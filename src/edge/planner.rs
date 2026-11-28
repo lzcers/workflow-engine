@@ -1,26 +1,19 @@
-//! 类型状态标记、擦除后的边规划器与零拷贝热路径辅助。
+//! 擦除后的边规划器与零拷贝热路径辅助。
 
 use std::sync::Arc;
 
-use serde::Serialize;
+use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 
 use super::{EdgeError, EdgeKind};
 use crate::node::NodeError;
 
-// Builder 类型状态标记
-pub struct Unconditional;
-pub struct Condition<F>(pub(super) F);
-pub struct Identity;
-pub struct Transform<F>(pub(super) F);
-
 type SuccessPlannerFn = Box<dyn Fn(&Value) -> Result<Vec<Value>, EdgeError> + Send + Sync>;
 type FailurePlannerFn =
     Box<dyn Fn(&Value, &NodeError) -> Result<Vec<Value>, EdgeError> + Send + Sync>;
 
-/// 擦除后的边规划器（对外部不透明），统一承载透传、条件过滤与载荷转换。
-#[doc(hidden)]
-pub struct EdgePlanner(Planner);
+/// 擦除后的边规划器，统一承载透传、条件过滤与载荷转换。
+pub(super) struct EdgePlanner(Planner);
 
 enum Planner {
     /// 无条件且无转换：直接透传原值或解包 JSON 数组，零 serde 往返。
@@ -84,6 +77,23 @@ impl EdgePlanner {
             Planner::PassThrough(EdgeKind::Success) | Planner::Success(_) => Ok(Vec::new()),
         }
     }
+}
+
+pub(super) fn deserialize_src<Src: DeserializeOwned>(
+    src: &Arc<str>,
+    value: &Value,
+    kind: EdgeKind,
+) -> Result<Src, EdgeError> {
+    Src::deserialize(value).map_err(|e| match kind {
+        EdgeKind::Success => EdgeError::BadSrcOut {
+            src: src.clone(),
+            detail: e.to_string(),
+        },
+        EdgeKind::Failure => EdgeError::BadSrcIn {
+            src: src.clone(),
+            detail: e.to_string(),
+        },
+    })
 }
 
 pub(super) fn pass_through_value(
