@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use futures::future::BoxFuture;
+use async_trait::async_trait;
 use serde_json::Value;
 use sqlx::PgPool;
 
@@ -219,233 +219,215 @@ impl PgTaskRepo {
     }
 }
 
+#[async_trait]
 impl TaskStore for PgTaskRepo {
-    fn enqueue(&self, task: Task) -> BoxFuture<'_, Result<RunHandle, StorageError>> {
-        Box::pin(async move {
-            let mut tx = self.pool.begin().await?;
-            let run = submit_in_tx(&mut tx, task).await?;
-            tx.commit().await?;
-            Ok(run)
-        })
+    async fn enqueue(&self, task: Task) -> Result<RunHandle, StorageError> {
+        let mut tx = self.pool.begin().await?;
+        let run = submit_in_tx(&mut tx, task).await?;
+        tx.commit().await?;
+        Ok(run)
     }
 
-    fn claim_many<'a>(
-        &'a self,
-        workflow_id: &'a str,
+    async fn claim_many(
+        &self,
+        workflow_id: &str,
         limit: usize,
-    ) -> BoxFuture<'a, Result<Vec<TaskRecord>, StorageError>> {
-        Box::pin(async move {
-            if limit == 0 {
-                return Ok(Vec::new());
-            }
-            let mut tx = self.pool.begin().await?;
-            let sql = format!(
-                r#"
-                WITH candidate AS (
-                    SELECT wt.task_id
-                    FROM tasks wt
-                    WHERE wt.workflow_id = $1
-                      AND wt.status IN ('pending', 'running')
-                      AND (wt.lease_until IS NULL OR wt.lease_until <= clock_timestamp())
-                      AND (wt.available_at IS NULL OR wt.available_at <= clock_timestamp())
-                    ORDER BY wt.task_id
-                    LIMIT $3
-                    FOR UPDATE SKIP LOCKED
-                )
-                UPDATE tasks
-                SET status = 'running',
-                    error = CASE WHEN attempt >= $6 THEN
-                        COALESCE(error, CASE WHEN lease_until IS NOT NULL THEN $4 ELSE $5 END)
-                        ELSE NULL END,
-                    available_at = NULL,
-                    lease_until = clock_timestamp() + make_interval(secs => $2),
-                    attempt = attempt + 1,
-                    updated_at = clock_timestamp()
-                WHERE workflow_id = $1
-                  AND task_id IN (SELECT task_id FROM candidate)
-                RETURNING {ROW_COLS}
-                "#
-            );
-            let mut rows = sqlx::query_as::<_, TaskRow>(&sql)
-                .bind(workflow_id)
-                .bind(LEASE_DURATION.as_secs_f64())
-                .bind(i64::try_from(limit).unwrap_or(i64::MAX))
-                .bind(LEASE_EXPIRED_ERR)
-                .bind(BUDGET_EXHAUSTED_ERR)
-                .bind(MAX_ATTEMPTS)
-                .fetch_all(&mut *tx)
-                .await?;
-            tx.commit().await?;
-            rows.sort_unstable_by_key(|row| row.task_id);
-            Ok(rows.into_iter().map(TaskRecord::from).collect())
-        })
-    }
-
-    fn renew_claim<'a>(
-        &'a self,
-        task: &'a TaskRecord,
-    ) -> BoxFuture<'a, Result<Option<chrono::DateTime<chrono::Utc>>, StorageError>> {
-        Box::pin(async move {
-            let mut tx = self.pool.begin().await?;
-            match Self::lock_task(&mut tx, task).await {
-                Ok(_) => {}
-                Err(StorageError::ClaimLost { .. }) => return Ok(None),
-                Err(error) => return Err(error),
-            }
-            let lease_until = sqlx::query_scalar(
-                r#"
-                UPDATE tasks
-                SET lease_until = clock_timestamp() + make_interval(secs => $4),
-                    updated_at = clock_timestamp()
-                WHERE workflow_id = $1 AND task_id = $2
-                  AND attempt = $3
-                  AND status = 'running' AND lease_until > clock_timestamp()
-                RETURNING lease_until
-                "#,
+    ) -> Result<Vec<TaskRecord>, StorageError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut tx = self.pool.begin().await?;
+        let sql = format!(
+            r#"
+            WITH candidate AS (
+                SELECT wt.task_id
+                FROM tasks wt
+                WHERE wt.workflow_id = $1
+                  AND wt.status IN ('pending', 'running')
+                  AND (wt.lease_until IS NULL OR wt.lease_until <= clock_timestamp())
+                  AND (wt.available_at IS NULL OR wt.available_at <= clock_timestamp())
+                ORDER BY wt.task_id
+                LIMIT $3
+                FOR UPDATE SKIP LOCKED
             )
-            .bind(&task.workflow_id)
-            .bind(task.task_id)
-            .bind(task.attempt)
+            UPDATE tasks
+            SET status = 'running',
+                error = CASE WHEN attempt >= $6 THEN
+                    COALESCE(error, CASE WHEN lease_until IS NOT NULL THEN $4 ELSE $5 END)
+                    ELSE NULL END,
+                available_at = NULL,
+                lease_until = clock_timestamp() + make_interval(secs => $2),
+                attempt = attempt + 1,
+                updated_at = clock_timestamp()
+            WHERE workflow_id = $1
+              AND task_id IN (SELECT task_id FROM candidate)
+            RETURNING {ROW_COLS}
+            "#
+        );
+        let mut rows = sqlx::query_as::<_, TaskRow>(&sql)
+            .bind(workflow_id)
             .bind(LEASE_DURATION.as_secs_f64())
-            .fetch_optional(&mut *tx)
+            .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+            .bind(LEASE_EXPIRED_ERR)
+            .bind(BUDGET_EXHAUSTED_ERR)
+            .bind(MAX_ATTEMPTS)
+            .fetch_all(&mut *tx)
             .await?;
-            tx.commit().await?;
-            Ok(lease_until)
-        })
+        tx.commit().await?;
+        rows.sort_unstable_by_key(|row| row.task_id);
+        Ok(rows.into_iter().map(TaskRecord::from).collect())
     }
 
-    fn settle_success<'a>(
-        &'a self,
-        task: &'a TaskRecord,
-        output: &'a Value,
-        successors: &'a [Successor],
-        rules: &'a SettlementRules,
-    ) -> BoxFuture<'a, Result<(), StorageError>> {
-        Box::pin(async move {
-            self.settle(task, SettleOutcome::Succeeded(output), successors, rules)
-                .await
-        })
+    async fn renew_claim(
+        &self,
+        task: &TaskRecord,
+    ) -> Result<Option<chrono::DateTime<chrono::Utc>>, StorageError> {
+        let mut tx = self.pool.begin().await?;
+        match Self::lock_task(&mut tx, task).await {
+            Ok(_) => {}
+            Err(StorageError::ClaimLost { .. }) => return Ok(None),
+            Err(error) => return Err(error),
+        }
+        let lease_until = sqlx::query_scalar(
+            r#"
+            UPDATE tasks
+            SET lease_until = clock_timestamp() + make_interval(secs => $4),
+                updated_at = clock_timestamp()
+            WHERE workflow_id = $1 AND task_id = $2
+              AND attempt = $3
+              AND status = 'running' AND lease_until > clock_timestamp()
+            RETURNING lease_until
+            "#,
+        )
+        .bind(&task.workflow_id)
+        .bind(task.task_id)
+        .bind(task.attempt)
+        .bind(LEASE_DURATION.as_secs_f64())
+        .fetch_optional(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(lease_until)
     }
 
-    fn settle_failure<'a>(
-        &'a self,
-        task: &'a TaskRecord,
-        message: &'a str,
-        successors: &'a [Successor],
-        rules: &'a SettlementRules,
-    ) -> BoxFuture<'a, Result<(), StorageError>> {
-        Box::pin(async move {
-            self.settle(
-                task,
-                SettleOutcome::failure(message, successors),
-                successors,
-                rules,
-            )
+    async fn settle_success(
+        &self,
+        task: &TaskRecord,
+        output: &Value,
+        successors: &[Successor],
+        rules: &SettlementRules,
+    ) -> Result<(), StorageError> {
+        self.settle(task, SettleOutcome::Succeeded(output), successors, rules)
             .await
-        })
     }
 
-    fn schedule_retry<'a>(
-        &'a self,
-        task: &'a TaskRecord,
-        message: &'a str,
+    async fn settle_failure(
+        &self,
+        task: &TaskRecord,
+        message: &str,
+        successors: &[Successor],
+        rules: &SettlementRules,
+    ) -> Result<(), StorageError> {
+        self.settle(
+            task,
+            SettleOutcome::failure(message, successors),
+            successors,
+            rules,
+        )
+        .await
+    }
+
+    async fn schedule_retry(
+        &self,
+        task: &TaskRecord,
+        message: &str,
         delay: Duration,
-    ) -> BoxFuture<'a, Result<(), StorageError>> {
-        Box::pin(async move {
-            let mut tx = self.pool.begin().await?;
-            Self::lock_task(&mut tx, task).await?;
-            let result = sqlx::query(
-                r#"
-                UPDATE tasks
-                SET status = 'pending', error = $4, lease_until = NULL,
-                    available_at = clock_timestamp() + make_interval(secs => $5),
-                    updated_at = clock_timestamp()
-                WHERE workflow_id = $1 AND task_id = $2
-                  AND attempt = $3
-                  AND status = 'running' AND attempt < $6
-                  AND lease_until > clock_timestamp()
-                "#,
-            )
-            .bind(&task.workflow_id)
-            .bind(task.task_id)
-            .bind(task.attempt)
-            .bind(message)
-            .bind(delay.as_secs_f64())
-            .bind(MAX_ATTEMPTS)
-            .execute(&mut *tx)
-            .await?;
-            if result.rows_affected() == 0 {
-                return Err(claim_lost(task));
-            }
-            tx.commit().await?;
-            Ok(())
-        })
+    ) -> Result<(), StorageError> {
+        let mut tx = self.pool.begin().await?;
+        Self::lock_task(&mut tx, task).await?;
+        let result = sqlx::query(
+            r#"
+            UPDATE tasks
+            SET status = 'pending', error = $4, lease_until = NULL,
+                available_at = clock_timestamp() + make_interval(secs => $5),
+                updated_at = clock_timestamp()
+            WHERE workflow_id = $1 AND task_id = $2
+              AND attempt = $3
+              AND status = 'running' AND attempt < $6
+              AND lease_until > clock_timestamp()
+            "#,
+        )
+        .bind(&task.workflow_id)
+        .bind(task.task_id)
+        .bind(task.attempt)
+        .bind(message)
+        .bind(delay.as_secs_f64())
+        .bind(MAX_ATTEMPTS)
+        .execute(&mut *tx)
+        .await?;
+        if result.rows_affected() == 0 {
+            return Err(claim_lost(task));
+        }
+        tx.commit().await?;
+        Ok(())
     }
 
-    fn release_claim<'a>(
-        &'a self,
-        task: &'a TaskRecord,
-        error: Option<&'a str>,
+    async fn release_claim(
+        &self,
+        task: &TaskRecord,
+        error: Option<&str>,
         delay: Option<Duration>,
-    ) -> BoxFuture<'a, Result<(), StorageError>> {
-        Box::pin(async move {
-            let mut tx = self.pool.begin().await?;
-            Self::lock_task(&mut tx, task).await?;
-            let result = sqlx::query(
-                r#"
-                UPDATE tasks
-                SET lease_until = NULL,
-                    error = COALESCE($4, error),
-                    available_at = CASE
-                        WHEN $5::double precision IS NOT NULL AND attempt < $6
-                        THEN clock_timestamp() + make_interval(secs => $5)
-                        ELSE available_at
-                    END,
-                    updated_at = clock_timestamp()
-                WHERE workflow_id = $1 AND task_id = $2
-                  AND attempt = $3
-                  AND status = 'running' AND lease_until > clock_timestamp()
-                "#,
-            )
-            .bind(&task.workflow_id)
-            .bind(task.task_id)
-            .bind(task.attempt)
-            .bind(error)
-            .bind(delay.map(|d| d.as_secs_f64()))
-            .bind(MAX_ATTEMPTS)
-            .execute(&mut *tx)
-            .await?;
-            if result.rows_affected() == 0 {
-                return Err(claim_lost(task));
-            }
-            tx.commit().await?;
-            Ok(())
-        })
+    ) -> Result<(), StorageError> {
+        let mut tx = self.pool.begin().await?;
+        Self::lock_task(&mut tx, task).await?;
+        let result = sqlx::query(
+            r#"
+            UPDATE tasks
+            SET lease_until = NULL,
+                error = COALESCE($4, error),
+                available_at = CASE
+                    WHEN $5::double precision IS NOT NULL AND attempt < $6
+                    THEN clock_timestamp() + make_interval(secs => $5)
+                    ELSE available_at
+                END,
+                updated_at = clock_timestamp()
+            WHERE workflow_id = $1 AND task_id = $2
+              AND attempt = $3
+              AND status = 'running' AND lease_until > clock_timestamp()
+            "#,
+        )
+        .bind(&task.workflow_id)
+        .bind(task.task_id)
+        .bind(task.attempt)
+        .bind(error)
+        .bind(delay.map(|d| d.as_secs_f64()))
+        .bind(MAX_ATTEMPTS)
+        .execute(&mut *tx)
+        .await?;
+        if result.rows_affected() == 0 {
+            return Err(claim_lost(task));
+        }
+        tx.commit().await?;
+        Ok(())
     }
 
-    fn ready_workflows<'a>(
-        &'a self,
-        workflow_ids: &'a [String],
-    ) -> BoxFuture<'a, Result<Vec<String>, StorageError>> {
-        Box::pin(async move {
-            if workflow_ids.is_empty() {
-                return Ok(Vec::new());
-            }
-            let ids = sqlx::query_scalar(
-                r#"
-                SELECT DISTINCT workflow_id
-                FROM tasks
-                WHERE workflow_id = ANY($1)
-                  AND status IN ('pending', 'running')
-                  AND (lease_until IS NULL OR lease_until <= clock_timestamp())
-                  AND (available_at IS NULL OR available_at <= clock_timestamp())
-                "#,
-            )
-            .bind(workflow_ids)
-            .fetch_all(&self.pool)
-            .await?;
-            Ok(ids)
-        })
+    async fn ready_workflows(&self, workflow_ids: &[String]) -> Result<Vec<String>, StorageError> {
+        if workflow_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids = sqlx::query_scalar(
+            r#"
+            SELECT DISTINCT workflow_id
+            FROM tasks
+            WHERE workflow_id = ANY($1)
+              AND status IN ('pending', 'running')
+              AND (lease_until IS NULL OR lease_until <= clock_timestamp())
+              AND (available_at IS NULL OR available_at <= clock_timestamp())
+            "#,
+        )
+        .bind(workflow_ids)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(ids)
     }
 }
 

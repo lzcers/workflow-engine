@@ -2,7 +2,7 @@
 
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
-use futures::future::BoxFuture;
+use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -30,10 +30,7 @@ pub enum Dispatch {
     /// 为 `->!` / `->+` 的每条输入建立独立子图作用域并创建 `pending` 任务。
     PerInputScope,
     /// 在共享作用域内合并至状态为 `collecting` 的 JOIN 任务的指定槽位。
-    Join {
-        key: &'static str,
-        merge: MergeMode,
-    },
+    Join { key: &'static str, merge: MergeMode },
 }
 
 /// 一条边的后继输入及目标信息；由存储层原子路由、创建作用域和任务。
@@ -155,62 +152,61 @@ pub(crate) fn merge_join_slot(
 }
 
 /// 引擎与调度器共用的内部任务存储契约，统一使用 [`StorageError`]。
+#[async_trait]
 pub(crate) trait TaskStore: Send + Sync {
     /// 提交已准备好入口路径的独立任务，事务提交成功后返回运行身份。
-    fn enqueue(&self, task: Task) -> BoxFuture<'_, Result<RunHandle, StorageError>>;
+    async fn enqueue(&self, task: Task) -> Result<RunHandle, StorageError>;
 
     /// 在指定工作流的全部运行中认领一批可执行任务，最多 `limit` 个，按 `task_id` 升序。
-    fn claim_many<'a>(
-        &'a self,
-        workflow_id: &'a str,
+    async fn claim_many(
+        &self,
+        workflow_id: &str,
         limit: usize,
-    ) -> BoxFuture<'a, Result<Vec<TaskRecord>, StorageError>>;
+    ) -> Result<Vec<TaskRecord>, StorageError>;
 
     /// 延长仍有效的认领至数据库当前时间 + [`LEASE_DURATION`]，返回新截止时间。
-    fn renew_claim<'a>(
-        &'a self,
-        task: &'a TaskRecord,
-    ) -> BoxFuture<'a, Result<Option<chrono::DateTime<chrono::Utc>>, StorageError>>;
+    async fn renew_claim(
+        &self,
+        task: &TaskRecord,
+    ) -> Result<Option<chrono::DateTime<chrono::Utc>>, StorageError>;
 
     /// 释放当前有效认领；可附带错误说明与可选短退避，保留崩溃/结算错误现场。
-    fn release_claim<'a>(
-        &'a self,
-        task: &'a TaskRecord,
-        error: Option<&'a str>,
+    async fn release_claim(
+        &self,
+        task: &TaskRecord,
+        error: Option<&str>,
         delay: Option<Duration>,
-    ) -> BoxFuture<'a, Result<(), StorageError>>;
+    ) -> Result<(), StorageError>;
 
     /// 在同一事务内写入产物、标记成功、批量入队后继并推进受影响的 collecting JOIN。
-    fn settle_success<'a>(
-        &'a self,
-        task: &'a TaskRecord,
-        output: &'a Value,
-        successors: &'a [Successor],
-        rules: &'a SettlementRules,
-    ) -> BoxFuture<'a, Result<(), StorageError>>;
+    async fn settle_success(
+        &self,
+        task: &TaskRecord,
+        output: &Value,
+        successors: &[Successor],
+        rules: &SettlementRules,
+    ) -> Result<(), StorageError>;
 
     /// 在同一事务内结算失败（`superseded` 或 `failed`）、入队失败后继并推进受影响的 collecting JOIN。
-    fn settle_failure<'a>(
-        &'a self,
-        task: &'a TaskRecord,
-        message: &'a str,
-        successors: &'a [Successor],
-        rules: &'a SettlementRules,
-    ) -> BoxFuture<'a, Result<(), StorageError>>;
+    async fn settle_failure(
+        &self,
+        task: &TaskRecord,
+        message: &str,
+        successors: &[Successor],
+        rules: &SettlementRules,
+    ) -> Result<(), StorageError>;
 
     /// 将可重试失败的任务放回 `pending` 并设置下次可认领时间 `available_at`。
-    fn schedule_retry<'a>(
-        &'a self,
-        task: &'a TaskRecord,
-        message: &'a str,
+    async fn schedule_retry(
+        &self,
+        task: &TaskRecord,
+        message: &str,
         delay: Duration,
-    ) -> BoxFuture<'a, Result<(), StorageError>>;
+    ) -> Result<(), StorageError>;
 
     /// 共享轮询器批量探测哪些已注册工作流存在立即可认领的任务（命中 `idx_tasks_claim` 部分索引）。
-    fn ready_workflows<'a>(
-        &'a self,
-        workflow_ids: &'a [String],
-    ) -> BoxFuture<'a, Result<Vec<String>, StorageError>>;
+    /// 纯只读 SELECT DISTINCT，不开写事务、不加锁
+    async fn ready_workflows(&self, workflow_ids: &[String]) -> Result<Vec<String>, StorageError>;
 }
 
 #[cfg(test)]

@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 
-use futures::future::BoxFuture;
+use async_trait::async_trait;
 use serde_json::{Value, json};
 use sqlx::{SqlitePool, sqlite::SqlitePoolOptions};
 use tokio::{
@@ -321,97 +321,85 @@ impl Store {
     }
 }
 
+#[async_trait]
 impl TaskStore for Store {
-    fn enqueue(&self, _: crate::Task) -> BoxFuture<'_, Result<crate::RunHandle, StorageError>> {
-        Box::pin(async { unreachable!("run_task receives an existing claim") })
+    async fn enqueue(&self, _: crate::Task) -> Result<crate::RunHandle, StorageError> {
+        unreachable!("run_task receives an existing claim")
     }
 
-    fn claim_many<'a>(
-        &'a self,
-        _: &'a str,
-        _: usize,
-    ) -> BoxFuture<'a, Result<Vec<TaskRecord>, StorageError>> {
-        Box::pin(async { unreachable!("run_task receives an existing claim") })
+    async fn claim_many(&self, _: &str, _: usize) -> Result<Vec<TaskRecord>, StorageError> {
+        unreachable!("run_task receives an existing claim")
     }
 
-    fn renew_claim<'a>(
-        &'a self,
-        task: &'a TaskRecord,
-    ) -> BoxFuture<'a, Result<Option<chrono::DateTime<chrono::Utc>>, StorageError>> {
-        Box::pin(async move {
-            assert_eq!(task.attempt, 1, "renewal must not create another attempt");
-            self.renewals.fetch_add(1, Ordering::SeqCst);
-            if self.committed.load(Ordering::SeqCst) {
-                return Ok(None);
-            }
-            let result = self
-                .script
-                .lock()
-                .unwrap()
-                .pop_front()
-                .unwrap_or(Renewal::Healthy);
-            match result {
-                Renewal::Healthy => Ok(Some(chrono::Utc::now() + chrono::Duration::seconds(300))),
-                Renewal::Error => Err(StorageError::Other("database unavailable".into())),
-                Renewal::Lost => Ok(None),
-                Renewal::Hanging => pending().await,
-            }
-        })
+    async fn renew_claim(
+        &self,
+        task: &TaskRecord,
+    ) -> Result<Option<chrono::DateTime<chrono::Utc>>, StorageError> {
+        assert_eq!(task.attempt, 1, "renewal must not create another attempt");
+        self.renewals.fetch_add(1, Ordering::SeqCst);
+        if self.committed.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        let result = self
+            .script
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or(Renewal::Healthy);
+        match result {
+            Renewal::Healthy => Ok(Some(chrono::Utc::now() + chrono::Duration::seconds(300))),
+            Renewal::Error => Err(StorageError::Other("database unavailable".into())),
+            Renewal::Lost => Ok(None),
+            Renewal::Hanging => pending().await,
+        }
     }
 
-    fn settle_success<'a>(
-        &'a self,
-        _: &'a TaskRecord,
-        _: &'a Value,
-        _: &'a [Successor],
-        _: &'a SettlementRules,
-    ) -> BoxFuture<'a, Result<(), StorageError>> {
-        Box::pin(async move {
-            self.settlements.fetch_add(1, Ordering::SeqCst);
-            if !self.settlement_delay.is_zero() {
-                sleep(self.settlement_delay).await;
-            }
-            self.committed.store(true, Ordering::SeqCst);
-            Ok(())
-        })
+    async fn settle_success(
+        &self,
+        _: &TaskRecord,
+        _: &Value,
+        _: &[Successor],
+        _: &SettlementRules,
+    ) -> Result<(), StorageError> {
+        self.settlements.fetch_add(1, Ordering::SeqCst);
+        if !self.settlement_delay.is_zero() {
+            sleep(self.settlement_delay).await;
+        }
+        self.committed.store(true, Ordering::SeqCst);
+        Ok(())
     }
 
-    fn settle_failure<'a>(
-        &'a self,
-        _: &'a TaskRecord,
-        _: &'a str,
-        _: &'a [Successor],
-        _: &'a SettlementRules,
-    ) -> BoxFuture<'a, Result<(), StorageError>> {
-        Box::pin(async { panic!("lease loss must not be recorded as a business failure") })
+    async fn settle_failure(
+        &self,
+        _: &TaskRecord,
+        _: &str,
+        _: &[Successor],
+        _: &SettlementRules,
+    ) -> Result<(), StorageError> {
+        panic!("lease loss must not be recorded as a business failure")
     }
 
-    fn schedule_retry<'a>(
-        &'a self,
-        _: &'a TaskRecord,
-        _: &'a str,
+    async fn schedule_retry(
+        &self,
+        _: &TaskRecord,
+        _: &str,
         _: Duration,
-    ) -> BoxFuture<'a, Result<(), StorageError>> {
-        Box::pin(async { panic!("lease loss must not be recorded as a retry") })
+    ) -> Result<(), StorageError> {
+        panic!("lease loss must not be recorded as a retry")
     }
 
-    fn release_claim<'a>(
-        &'a self,
-        _: &'a TaskRecord,
-        _: Option<&'a str>,
+    async fn release_claim(
+        &self,
+        _: &TaskRecord,
+        _: Option<&str>,
         _: Option<Duration>,
-    ) -> BoxFuture<'a, Result<(), StorageError>> {
-        Box::pin(async move {
-            self.releases.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        })
+    ) -> Result<(), StorageError> {
+        self.releases.fetch_add(1, Ordering::SeqCst);
+        Ok(())
     }
 
-    fn ready_workflows<'a>(
-        &'a self,
-        _: &'a [String],
-    ) -> BoxFuture<'a, Result<Vec<String>, StorageError>> {
-        Box::pin(async { Ok(Vec::new()) })
+    async fn ready_workflows(&self, _: &[String]) -> Result<Vec<String>, StorageError> {
+        Ok(Vec::new())
     }
 }
 

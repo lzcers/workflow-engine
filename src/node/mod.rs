@@ -6,7 +6,7 @@
 
 use std::{any::TypeId, future::Future, marker::PhantomData, sync::Arc};
 
-use futures::future::BoxFuture;
+use async_trait::async_trait;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 
@@ -156,6 +156,7 @@ impl TypeFingerprint {
 }
 
 /// 擦除后的节点接口：对 `Value` 执行，隐藏具体 `In`/`Out`。
+#[async_trait]
 pub(crate) trait AnyNode<Ctx>: Send + Sync {
     fn role(&self) -> NodeRole;
     fn trigger(&self) -> Option<Trigger>;
@@ -164,12 +165,9 @@ pub(crate) trait AnyNode<Ctx>: Send + Sync {
     fn validate_input(&self, input: &Value) -> Result<(), serde_json::Error>;
 
     /// `name` 为节点名，仅用于错误信息。
-    fn execute<'a>(
-        &'a self,
-        name: &'a str,
-        ctx: &'a mut Ctx,
-        input: Value,
-    ) -> BoxFuture<'a, Result<Value, NodeError>>;
+    async fn execute(&self, name: &str, ctx: &mut Ctx, input: Value) -> Result<Value, NodeError>
+    where
+        Ctx: Send;
 }
 
 /// 调度器对任务上下文的契约：承载每任务上下文派发与统一生命周期观测钩子。
@@ -203,6 +201,7 @@ pub trait NodeContext: Send {
     }
 }
 
+#[async_trait]
 impl<Ctx, N> AnyNode<Ctx> for N
 where
     Ctx: Send,
@@ -228,19 +227,15 @@ where
         <N::In as Deserialize>::deserialize(input).map(|_| ())
     }
 
-    fn execute<'a>(
-        &'a self,
-        name: &'a str,
-        ctx: &'a mut Ctx,
-        input: Value,
-    ) -> BoxFuture<'a, Result<Value, NodeError>> {
-        Box::pin(async move {
-            let input: N::In = serde_json::from_value(input)
-                .map_err(|e| NodeError::permanent(format!("bad {} input: {e}", name)))?;
-            let out = N::execute(self, ctx, input).await?;
-            serde_json::to_value(out)
-                .map_err(|e| NodeError::permanent(format!("serialize {} output: {e}", name)))
-        })
+    async fn execute(&self, name: &str, ctx: &mut Ctx, input: Value) -> Result<Value, NodeError>
+    where
+        Ctx: Send,
+    {
+        let input: N::In = serde_json::from_value(input)
+            .map_err(|e| NodeError::permanent(format!("bad {} input: {e}", name)))?;
+        let out = N::execute(self, ctx, input).await?;
+        serde_json::to_value(out)
+            .map_err(|e| NodeError::permanent(format!("serialize {} output: {e}", name)))
     }
 }
 

@@ -37,8 +37,8 @@ impl Default for WorkerOptions {
 pub struct Workflow {
     graph: Arc<dyn ErasedGraph>,
     store: Arc<dyn TaskStore>,
-    worker: Option<JoinHandle<()>>,
-    wake: Arc<Notify>,
+    worker: Option<JoinHandle<()>>, //工作流实例持有的 Scheduler 句柄
+    wake: Arc<Notify>, // 当前工作流的即时唤醒信号，外部 WakeHub 可以用它来唤醒 Workflow
     shutdown: watch::Sender<bool>,
     _registration: Option<HubRegistration>,
 }
@@ -65,6 +65,7 @@ impl Workflow {
     {
         let wake = Arc::new(Notify::new());
         let (shutdown, shutdown_rx) = watch::channel(false);
+        // 向 WakeHub 注册自己，用于被唤醒
         let registration = hub.register(
             graph.workflow_id().to_owned(),
             wake.clone(),
@@ -75,9 +76,11 @@ impl Workflow {
             .with_wake(wake.clone())
             .with_shared_poller()
             .with_shutdown(shutdown_rx);
+
         let worker = tokio::spawn(async move {
             scheduler.run().await;
         });
+
         Self {
             graph,
             store,

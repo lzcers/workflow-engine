@@ -95,43 +95,6 @@ where
         }
     }
 
-    fn handle_task_completion(
-        &self,
-        result: Result<Option<(TaskRecord, ExecutionOutcome<Ctx>)>, tokio::task::JoinError>,
-        callbacks: &mut JoinSet<()>,
-    ) {
-        match result {
-            Ok(Some((task, outcome))) => {
-                // 结算已落库：立即唤醒下游认领，并在独立回调集合中执行钩子（不占执行槽）。
-                if matches!(
-                    outcome,
-                    ExecutionOutcome::Success { ref successors, .. }
-                        | ExecutionOutcome::Failure { ref successors, .. }
-                        if !successors.is_empty()
-                ) {
-                    self.wake.notify_one();
-                }
-                let graph = self.graph.clone();
-                callbacks.spawn(async move {
-                    if let Err(panic) =
-                        AssertUnwindSafe(notify_outcome(graph.as_ref(), &task, outcome))
-                            .catch_unwind()
-                            .await
-                    {
-                        error!(
-                            panic = %panic_detail(&panic),
-                            "task callback panicked after settlement"
-                        );
-                    }
-                });
-            }
-            Ok(None) => {}
-            Err(e) => {
-                error!(error = %e, "settle task join failed");
-            }
-        }
-    }
-
     async fn run_loop(
         &self,
         in_flight: &mut JoinSet<Option<(TaskRecord, ExecutionOutcome<Ctx>)>>,
@@ -219,6 +182,43 @@ where
             Err(error) => {
                 error!(error = %error, "worker claim failed");
                 0
+            }
+        }
+    }
+
+    fn handle_task_completion(
+        &self,
+        result: Result<Option<(TaskRecord, ExecutionOutcome<Ctx>)>, tokio::task::JoinError>,
+        callbacks: &mut JoinSet<()>,
+    ) {
+        match result {
+            Ok(Some((task, outcome))) => {
+                // 结算已落库：立即唤醒下游认领，并在独立回调集合中执行钩子（不占执行槽）。
+                if matches!(
+                    outcome,
+                    ExecutionOutcome::Success { ref successors, .. }
+                        | ExecutionOutcome::Failure { ref successors, .. }
+                        if !successors.is_empty()
+                ) {
+                    self.wake.notify_one();
+                }
+                let graph = self.graph.clone();
+                callbacks.spawn(async move {
+                    if let Err(panic) =
+                        AssertUnwindSafe(notify_outcome(graph.as_ref(), &task, outcome))
+                            .catch_unwind()
+                            .await
+                    {
+                        error!(
+                            panic = %panic_detail(&panic),
+                            "task callback panicked after settlement"
+                        );
+                    }
+                });
+            }
+            Ok(None) => {}
+            Err(e) => {
+                error!(error = %e, "settle task join failed");
             }
         }
     }
