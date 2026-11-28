@@ -52,10 +52,6 @@ fn arrows_route_collections_as_one_input_or_as_individual_items() {
     .unwrap();
 
     let description = graph.describe();
-    assert!(!description.edges[3].has_transform);
-    assert!(description.edges[4].has_transform);
-    assert!(description.edges[4].has_condition);
-    assert!(!description.edges[0].has_condition);
     let modes: Vec<_> = description.edges.iter().map(|edge| edge.mode).collect();
     assert_eq!(
         modes,

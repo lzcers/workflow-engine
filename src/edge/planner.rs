@@ -5,7 +5,7 @@ use std::sync::Arc;
 use serde::Serialize;
 use serde_json::Value;
 
-use super::{EdgeError, EdgeKind, arrow::EdgeMode};
+use super::{EdgeError, EdgeKind};
 use crate::node::NodeError;
 
 // Builder 类型状态标记
@@ -18,87 +18,70 @@ type SuccessPlannerFn = Box<dyn Fn(&Value) -> Result<Vec<Value>, EdgeError> + Se
 type FailurePlannerFn =
     Box<dyn Fn(&Value, &NodeError) -> Result<Vec<Value>, EdgeError> + Send + Sync>;
 
-/// 内部规划器包装（对外部不透明）。
+/// 擦除后的边规划器（对外部不透明），统一承载透传、条件过滤与载荷转换。
 #[doc(hidden)]
-pub struct BuiltPlanner {
-    pub(super) kind: EdgeKind,
-    pub(super) has_condition: bool,
-    pub(super) has_transform: bool,
-    pub(super) planner: EdgePlanner,
-}
+pub struct EdgePlanner(Planner);
 
-impl BuiltPlanner {
-    pub(super) fn pass_through(kind: EdgeKind, mode: EdgeMode) -> Self {
-        let planner = if mode.is_expand() {
-            EdgePlanner::ExpandPassThrough
-        } else {
-            EdgePlanner::DirectPassThrough
-        };
-        Self {
-            kind,
-            has_condition: false,
-            has_transform: false,
-            planner,
-        }
-    }
-
-    pub(super) fn success(
-        has_condition: bool,
-        has_transform: bool,
-        f: impl Fn(&Value) -> Result<Vec<Value>, EdgeError> + Send + Sync + 'static,
-    ) -> Self {
-        Self {
-            kind: EdgeKind::Success,
-            has_condition,
-            has_transform,
-            planner: EdgePlanner::Success(Box::new(f)),
-        }
-    }
-
-    pub(super) fn failure(
-        has_condition: bool,
-        has_transform: bool,
-        f: impl Fn(&Value, &NodeError) -> Result<Vec<Value>, EdgeError> + Send + Sync + 'static,
-    ) -> Self {
-        Self {
-            kind: EdgeKind::Failure,
-            has_condition,
-            has_transform,
-            planner: EdgePlanner::Failure(Box::new(f)),
-        }
-    }
-}
-
-pub(super) enum EdgePlanner {
-    /// 无条件且无转换的单值直连：直接透传，零 serde 往返。
-    DirectPassThrough,
-    /// 无条件且无转换的列表展开：直接解包 JSON 数组，零元素 serde 往返。
-    ExpandPassThrough,
+enum Planner {
+    /// 无条件且无转换：直接透传原值或解包 JSON 数组，零 serde 往返。
+    PassThrough(EdgeKind),
     Success(SuccessPlannerFn),
     Failure(FailurePlannerFn),
 }
 
 impl EdgePlanner {
-    pub(super) fn plan_success(&self, src: &Arc<str>, out: &Value) -> Result<Vec<Value>, EdgeError> {
-        match self {
-            Self::DirectPassThrough => Ok(vec![out.clone()]),
-            Self::ExpandPassThrough => pass_through_value(src, out, true, EdgeKind::Success),
-            Self::Success(f) => f(out),
-            Self::Failure(_) => Ok(Vec::new()),
+    pub(super) fn pass_through(kind: EdgeKind) -> Self {
+        Self(Planner::PassThrough(kind))
+    }
+
+    pub(super) fn success(
+        f: impl Fn(&Value) -> Result<Vec<Value>, EdgeError> + Send + Sync + 'static,
+    ) -> Self {
+        Self(Planner::Success(Box::new(f)))
+    }
+
+    pub(super) fn failure(
+        f: impl Fn(&Value, &NodeError) -> Result<Vec<Value>, EdgeError> + Send + Sync + 'static,
+    ) -> Self {
+        Self(Planner::Failure(Box::new(f)))
+    }
+
+    pub(super) fn kind(&self) -> EdgeKind {
+        match &self.0 {
+            Planner::PassThrough(kind) => *kind,
+            Planner::Success(_) => EdgeKind::Success,
+            Planner::Failure(_) => EdgeKind::Failure,
+        }
+    }
+
+    pub(super) fn plan_success(
+        &self,
+        src: &Arc<str>,
+        is_expand: bool,
+        out: &Value,
+    ) -> Result<Vec<Value>, EdgeError> {
+        match &self.0 {
+            Planner::PassThrough(EdgeKind::Success) => {
+                pass_through_value(src, out, is_expand, EdgeKind::Success)
+            }
+            Planner::Success(f) => f(out),
+            Planner::PassThrough(EdgeKind::Failure) | Planner::Failure(_) => Ok(Vec::new()),
         }
     }
 
     pub(super) fn plan_failure(
         &self,
         src: &Arc<str>,
+        is_expand: bool,
         input: &Value,
         err: &NodeError,
     ) -> Result<Vec<Value>, EdgeError> {
-        match self {
-            Self::DirectPassThrough => Ok(vec![input.clone()]),
-            Self::ExpandPassThrough => pass_through_value(src, input, true, EdgeKind::Failure),
-            Self::Failure(f) => f(input, err),
-            Self::Success(_) => Ok(Vec::new()),
+        match &self.0 {
+            Planner::PassThrough(EdgeKind::Failure) => {
+                pass_through_value(src, input, is_expand, EdgeKind::Failure)
+            }
+            Planner::Failure(f) => f(input, err),
+            Planner::PassThrough(EdgeKind::Success) | Planner::Success(_) => Ok(Vec::new()),
         }
     }
 }

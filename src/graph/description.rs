@@ -59,11 +59,6 @@ pub struct EdgeDescription {
     pub kind: EdgeKind,
     /// 箭头的分发方式，对应 `->`、`->!`、`->*` 或 `->+`。
     pub mode: EdgeMode,
-    /// 是否在分发前通过 `|>` 转换载荷。
-    pub has_transform: bool,
-    /// 是否附带条件谓词 `when` / `when_error`。
-    #[serde(default)]
-    pub has_condition: bool,
 }
 
 impl<Ctx> Graph<Ctx> {
@@ -89,12 +84,12 @@ impl<Ctx> Graph<Ctx> {
             .success_edges
             .iter()
             .enumerate()
-            .map(|(index, edge)| describe_edge(EdgeKind::Success, index, edge))
+            .map(|(index, edge)| describe_edge(index, edge))
             .chain(
                 self.failure_edges
                     .iter()
                     .enumerate()
-                    .map(|(index, edge)| describe_edge(EdgeKind::Failure, index, edge)),
+                    .map(|(index, edge)| describe_edge(index, edge)),
             )
             .collect();
 
@@ -110,7 +105,8 @@ impl<Ctx> Graph<Ctx> {
     }
 }
 
-fn describe_edge(kind: EdgeKind, index: usize, edge: &Edge) -> EdgeDescription {
+fn describe_edge(index: usize, edge: &Edge) -> EdgeDescription {
+    let kind = edge.kind();
     let prefix = match kind {
         EdgeKind::Success => "success",
         EdgeKind::Failure => "failure",
@@ -122,8 +118,6 @@ fn describe_edge(kind: EdgeKind, index: usize, edge: &Edge) -> EdgeDescription {
         slot: edge.slot_key().map(str::to_owned),
         kind,
         mode: edge.mode(),
-        has_transform: edge.has_transform(),
-        has_condition: edge.has_condition(),
     }
 }
 

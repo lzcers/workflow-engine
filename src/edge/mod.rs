@@ -22,7 +22,7 @@ use serde_json::Value;
 pub use arrow::{Arrow, EdgeMode, direct, isolated_direct, isolated_expand, shared_expand};
 
 use builder::{CheckedFrom, EdgeFrom, Failure, Success};
-use planner::{BuiltPlanner, EdgePlanner};
+use planner::EdgePlanner;
 
 use crate::node::{EdgeSlot, Node, NodeError, NodeKey, TypeFingerprint};
 
@@ -48,15 +48,12 @@ pub enum EdgeError {
     BadDstIn { src: Arc<str>, detail: String },
 }
 
-/// 统一的图边：构造期擦除具体载荷类型，保留触发类型、路由模式、目标槽位与端口指纹。
+/// 统一的图边：构造期擦除具体载荷类型，保留端点、路由模式、目标槽位、端口指纹与规划行为。
 pub struct Edge {
-    kind: EdgeKind,
     src: Arc<str>,
     dst: Arc<str>,
     slot: Option<EdgeSlot>,
     mode: EdgeMode,
-    has_transform: bool,
-    has_condition: bool,
     src_type: TypeFingerprint,
     dst_type: TypeFingerprint,
     planner: EdgePlanner,
@@ -91,31 +88,28 @@ impl Edge {
         EdgeFrom::new(src.into())
     }
 
-    pub(super) fn from_built(
+    pub(super) fn new(
         src: Arc<str>,
         dst: Arc<str>,
         slot: Option<EdgeSlot>,
         mode: EdgeMode,
         src_type: TypeFingerprint,
         dst_type: TypeFingerprint,
-        built: BuiltPlanner,
+        planner: EdgePlanner,
     ) -> Self {
         Self {
-            kind: built.kind,
             src,
             dst,
             slot,
             mode,
-            has_transform: built.has_transform,
-            has_condition: built.has_condition,
             src_type,
             dst_type,
-            planner: built.planner,
+            planner,
         }
     }
 
     pub fn kind(&self) -> EdgeKind {
-        self.kind
+        self.planner.kind()
     }
 
     pub fn src(&self) -> &str {
@@ -146,14 +140,6 @@ impl Edge {
         self.mode
     }
 
-    pub fn has_transform(&self) -> bool {
-        self.has_transform
-    }
-
-    pub fn has_condition(&self) -> bool {
-        self.has_condition
-    }
-
     pub(crate) fn src_type(&self) -> TypeFingerprint {
         self.src_type
     }
@@ -163,10 +149,12 @@ impl Edge {
     }
 
     pub fn plan_success(&self, out: &Value) -> Result<Vec<Value>, EdgeError> {
-        self.planner.plan_success(&self.src, out)
+        self.planner
+            .plan_success(&self.src, self.mode.is_expand(), out)
     }
 
     pub fn plan_failure(&self, input: &Value, err: &NodeError) -> Result<Vec<Value>, EdgeError> {
-        self.planner.plan_failure(&self.src, input, err)
+        self.planner
+            .plan_failure(&self.src, self.mode.is_expand(), input, err)
     }
 }

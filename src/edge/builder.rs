@@ -9,7 +9,7 @@ use super::{
     Edge, EdgeError, EdgeKind,
     arrow::{Arrow, direct, isolated_direct, isolated_expand, shared_expand},
     planner::{
-        BuiltPlanner, Condition, Identity, Transform, Unconditional, pass_through_value,
+        Condition, EdgePlanner, Identity, Transform, Unconditional, pass_through_value,
         serialize_inputs,
     },
 };
@@ -143,7 +143,7 @@ impl<Kind, Src, DstIn> EdgeBuilder<Kind, Src, Src, DstIn, Unconditional, Identit
 impl<SrcOut, Payload, DstIn, Trans>
     EdgeBuilder<Success, SrcOut, Payload, DstIn, Unconditional, Trans>
 {
-    /// 附加成功触发条件；自动标记 `has_condition = true`（DSL 与命令式完全一致）。
+    /// 附加成功触发条件。
     pub fn when<F>(
         self,
         cond: F,
@@ -231,15 +231,15 @@ where
     (Cond, Trans): BuildPlanner<Kind, Src, Payload, DstIn>,
 {
     pub fn via(self, arrow: Arrow<Payload, DstIn>) -> Edge {
-        let built = (self.cond, self.trans).build(self.src.clone(), arrow);
-        Edge::from_built(
+        let planner = (self.cond, self.trans).build(self.src.clone(), arrow);
+        Edge::new(
             self.src,
             self.dst,
             self.slot,
             arrow.mode,
             TypeFingerprint::of::<Src>(),
             TypeFingerprint::of::<DstIn>(),
-            built,
+            planner,
         )
     }
 }
@@ -280,12 +280,12 @@ where
 
 #[doc(hidden)]
 pub trait BuildPlanner<Kind, Src, Payload, DstIn> {
-    fn build(self, src: Arc<str>, arrow: Arrow<Payload, DstIn>) -> BuiltPlanner;
+    fn build(self, src: Arc<str>, arrow: Arrow<Payload, DstIn>) -> EdgePlanner;
 }
 
 impl<SrcOut, DstIn> BuildPlanner<Success, SrcOut, SrcOut, DstIn> for (Unconditional, Identity) {
-    fn build(self, _: Arc<str>, arrow: Arrow<SrcOut, DstIn>) -> BuiltPlanner {
-        BuiltPlanner::pass_through(EdgeKind::Success, arrow.mode)
+    fn build(self, _: Arc<str>, _: Arrow<SrcOut, DstIn>) -> EdgePlanner {
+        EdgePlanner::pass_through(EdgeKind::Success)
     }
 }
 
@@ -294,10 +294,10 @@ where
     SrcOut: DeserializeOwned + 'static,
     C: Fn(&SrcOut) -> bool + Send + Sync + 'static,
 {
-    fn build(self, src: Arc<str>, arrow: Arrow<SrcOut, DstIn>) -> BuiltPlanner {
+    fn build(self, src: Arc<str>, arrow: Arrow<SrcOut, DstIn>) -> EdgePlanner {
         let (Condition(cond), _) = self;
         let is_expand = arrow.mode.is_expand();
-        BuiltPlanner::success(true, false, move |out: &Value| {
+        EdgePlanner::success(move |out: &Value| {
             let typed = SrcOut::deserialize(out).map_err(|e| EdgeError::BadSrcOut {
                 src: src.clone(),
                 detail: e.to_string(),
@@ -317,9 +317,9 @@ where
     DstIn: Serialize + 'static,
     T: Fn(&SrcOut) -> Payload + Send + Sync + 'static,
 {
-    fn build(self, src: Arc<str>, arrow: Arrow<Payload, DstIn>) -> BuiltPlanner {
+    fn build(self, src: Arc<str>, arrow: Arrow<Payload, DstIn>) -> EdgePlanner {
         let (_, Transform(trans)) = self;
-        BuiltPlanner::success(false, true, move |out: &Value| {
+        EdgePlanner::success(move |out: &Value| {
             let typed = SrcOut::deserialize(out).map_err(|e| EdgeError::BadSrcOut {
                 src: src.clone(),
                 detail: e.to_string(),
@@ -337,9 +337,9 @@ where
     C: Fn(&SrcOut) -> bool + Send + Sync + 'static,
     T: Fn(&SrcOut) -> Payload + Send + Sync + 'static,
 {
-    fn build(self, src: Arc<str>, arrow: Arrow<Payload, DstIn>) -> BuiltPlanner {
+    fn build(self, src: Arc<str>, arrow: Arrow<Payload, DstIn>) -> EdgePlanner {
         let (Condition(cond), Transform(trans)) = self;
-        BuiltPlanner::success(true, true, move |out: &Value| {
+        EdgePlanner::success(move |out: &Value| {
             let typed = SrcOut::deserialize(out).map_err(|e| EdgeError::BadSrcOut {
                 src: src.clone(),
                 detail: e.to_string(),
@@ -353,8 +353,8 @@ where
 }
 
 impl<SrcIn, DstIn> BuildPlanner<Failure, SrcIn, SrcIn, DstIn> for (Unconditional, Identity) {
-    fn build(self, _: Arc<str>, arrow: Arrow<SrcIn, DstIn>) -> BuiltPlanner {
-        BuiltPlanner::pass_through(EdgeKind::Failure, arrow.mode)
+    fn build(self, _: Arc<str>, _: Arrow<SrcIn, DstIn>) -> EdgePlanner {
+        EdgePlanner::pass_through(EdgeKind::Failure)
     }
 }
 
@@ -363,10 +363,10 @@ where
     SrcIn: DeserializeOwned + 'static,
     C: Fn(&SrcIn, &NodeError) -> bool + Send + Sync + 'static,
 {
-    fn build(self, src: Arc<str>, arrow: Arrow<SrcIn, DstIn>) -> BuiltPlanner {
+    fn build(self, src: Arc<str>, arrow: Arrow<SrcIn, DstIn>) -> EdgePlanner {
         let (Condition(cond), _) = self;
         let is_expand = arrow.mode.is_expand();
-        BuiltPlanner::failure(true, false, move |input: &Value, err: &NodeError| {
+        EdgePlanner::failure(move |input: &Value, err: &NodeError| {
             let typed = SrcIn::deserialize(input).map_err(|e| EdgeError::BadSrcIn {
                 src: src.clone(),
                 detail: e.to_string(),
@@ -386,9 +386,9 @@ where
     DstIn: Serialize + 'static,
     T: Fn(&SrcIn, &NodeError) -> Payload + Send + Sync + 'static,
 {
-    fn build(self, src: Arc<str>, arrow: Arrow<Payload, DstIn>) -> BuiltPlanner {
+    fn build(self, src: Arc<str>, arrow: Arrow<Payload, DstIn>) -> EdgePlanner {
         let (_, Transform(trans)) = self;
-        BuiltPlanner::failure(false, true, move |input: &Value, err: &NodeError| {
+        EdgePlanner::failure(move |input: &Value, err: &NodeError| {
             let typed = SrcIn::deserialize(input).map_err(|e| EdgeError::BadSrcIn {
                 src: src.clone(),
                 detail: e.to_string(),
@@ -406,9 +406,9 @@ where
     C: Fn(&SrcIn, &NodeError) -> bool + Send + Sync + 'static,
     T: Fn(&SrcIn, &NodeError) -> Payload + Send + Sync + 'static,
 {
-    fn build(self, src: Arc<str>, arrow: Arrow<Payload, DstIn>) -> BuiltPlanner {
+    fn build(self, src: Arc<str>, arrow: Arrow<Payload, DstIn>) -> EdgePlanner {
         let (Condition(cond), Transform(trans)) = self;
-        BuiltPlanner::failure(true, true, move |input: &Value, err: &NodeError| {
+        EdgePlanner::failure(move |input: &Value, err: &NodeError| {
             let typed = SrcIn::deserialize(input).map_err(|e| EdgeError::BadSrcIn {
                 src: src.clone(),
                 detail: e.to_string(),

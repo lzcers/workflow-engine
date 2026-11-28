@@ -42,7 +42,6 @@ impl<Ctx> Graph<Ctx> {
         }
 
         let mut covered_slots: HashMap<(&str, &str), usize> = HashMap::new();
-        let mut in_scope_unconditional_set: HashMap<(&str, &str), usize> = HashMap::new();
 
         for edge in self.success_edges.iter().chain(&self.failure_edges) {
             let src = edge.src();
@@ -114,32 +113,6 @@ impl<Ctx> Graph<Ctx> {
                         });
                     }
                     *covered_slots.entry((dst, spec.key)).or_insert(0) += 1;
-
-                    // 同作用域内多条无条件成功边禁止共写同一个单值 Set 槽位；条件边（XOR-Merge）允许。
-                    if edge.kind() == EdgeKind::Success
-                        && spec.merge == MergeMode::Set
-                        && !edge.has_condition()
-                    {
-                        let src_scopes: Vec<_> =
-                            subgraph_path(src_node.subgraph_id.as_deref()).collect();
-                        let dst_scopes: Vec<_> =
-                            subgraph_path(dst_node.subgraph_id.as_deref()).collect();
-                        if src_scopes.starts_with(&dst_scopes) {
-                            let count = in_scope_unconditional_set
-                                .entry((dst, spec.key))
-                                .or_insert(0);
-                            *count += 1;
-                            if *count > 1 {
-                                return Err(GraphError::InvalidJoin {
-                                    node: dst.to_owned(),
-                                    detail: format!(
-                                        "slot `{}` has multiple unconditional in-scope writers; mark it #[join(collect)] or guard with when(...)",
-                                        spec.key
-                                    ),
-                                });
-                            }
-                        }
-                    }
                 }
                 (TaskType::Normal, Some(edge_slot)) => {
                     return Err(GraphError::InvalidEdge {

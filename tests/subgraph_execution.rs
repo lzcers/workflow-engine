@@ -627,8 +627,8 @@ async fn retry_and_recovery_join(url: &str) {
             // XOR-Merge：两条互斥条件分支汇入同一个必填槽 xor_result: String。
             start -> pos_branch when(|v| *v >= 0),
             start -> neg_branch when(|v| *v < 0),
-            pos_branch -> joined::xor_result when(|v| *v >= 0) |> |v| format!("pos:{v}"),
-            neg_branch -> joined::xor_result when(|v| *v < 0) |> |v| format!("neg:{v}"),
+            pos_branch -> joined::xor_result |> |v| format!("pos:{v}"),
+            neg_branch -> joined::xor_result |> |v| format!("neg:{v}"),
             joined -> finish,
         }
     }
