@@ -24,7 +24,7 @@ impl<Ctx> Graph<Ctx> {
 
         let mut join_specs: HashMap<&str, Vec<SlotSpec>> = HashMap::new();
         for (name, entry) in &self.nodes {
-            if let Some(specs) = entry.node.join_slots() {
+            if let Some(specs) = entry.node.slots() {
                 let mut keys = HashSet::new();
                 for spec in &specs {
                     if !keys.insert(spec.key) {

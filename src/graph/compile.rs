@@ -50,7 +50,7 @@ impl<Ctx> Graph<Ctx> {
         let mut affected_joins: HashMap<Arc<str>, Vec<Arc<str>>> = HashMap::new();
 
         for (name, entry) in &self.nodes {
-            let Some(specs) = entry.node.join_slots() else {
+            let Some(specs) = entry.node.slots() else {
                 continue;
             };
             let rule = self.build_join_rule(name, &entry.scope_path, &specs, &incoming_all);

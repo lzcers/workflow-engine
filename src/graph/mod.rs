@@ -40,7 +40,7 @@ struct GraphNode<Ctx> {
 
 impl<Ctx> GraphNode<Ctx> {
     fn kind(&self) -> NodeKind {
-        if self.node.join_slots().is_some() {
+        if self.node.slots().is_some() {
             NodeKind::Join
         } else {
             NodeKind::Normal

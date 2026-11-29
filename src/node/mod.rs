@@ -43,8 +43,8 @@ pub trait Node<Ctx>: Send + Sync {
     /// 任务输出类型，对应 DB `task.output`。
     type Out: Serialize + DeserializeOwned + 'static;
 
-    /// JOIN 节点的输入槽位规格；普通节点返回 `None`，JOIN 节点返回 `Some(Self::In::slot_specs())`。
-    fn join_slots(&self) -> Option<Vec<SlotSpec>> {
+    /// 节点的输入槽位规格。`None` 表示接收完整输入，`Some(specs)` 表示按槽位汇合后执行。
+    fn slots(&self) -> Option<Vec<SlotSpec>> {
         None
     }
 
@@ -140,7 +140,7 @@ impl TypeFingerprint {
 /// 擦除后的节点接口：对 `Value` 执行，隐藏具体 `In`/`Out`。
 #[async_trait]
 pub(crate) trait AnyNode<Ctx>: Send + Sync {
-    fn join_slots(&self) -> Option<Vec<SlotSpec>>;
+    fn slots(&self) -> Option<Vec<SlotSpec>>;
     fn trigger(&self) -> Option<Trigger>;
     fn in_type(&self) -> TypeFingerprint;
     fn out_type(&self) -> TypeFingerprint;
@@ -189,8 +189,8 @@ where
     Ctx: Send,
     N: Node<Ctx> + 'static,
 {
-    fn join_slots(&self) -> Option<Vec<SlotSpec>> {
-        N::join_slots(self)
+    fn slots(&self) -> Option<Vec<SlotSpec>> {
+        N::slots(self)
     }
 
     fn trigger(&self) -> Option<Trigger> {

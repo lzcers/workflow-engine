@@ -128,7 +128,7 @@ impl<Ctx: Send, T: JoinInput + Send> Node<Ctx> for JoinNode<T> {
     type In = T;
     type Out = T;
 
-    fn join_slots(&self) -> Option<Vec<SlotSpec>> {
+    fn slots(&self) -> Option<Vec<SlotSpec>> {
         Some(T::slot_specs())
     }
 

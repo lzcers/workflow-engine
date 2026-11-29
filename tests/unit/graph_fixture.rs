@@ -38,7 +38,7 @@ impl Node<()> for FixtureNode {
     type In = FixtureValue;
     type Out = FixtureValue;
 
-    fn join_slots(&self) -> Option<Vec<SlotSpec>> {
+    fn slots(&self) -> Option<Vec<SlotSpec>> {
         self.slots.clone()
     }
 
