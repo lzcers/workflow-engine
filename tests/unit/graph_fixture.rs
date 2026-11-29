@@ -78,7 +78,7 @@ pub fn graph(
         }
     }
     for id in subgraphs {
-        builder = builder.subgraph(id, id, id.rsplit_once('.').map(|(parent, _)| parent));
+        builder = builder.subgraph(id, id);
     }
     let mut node_keys = HashMap::new();
     for &(name, _, subgraph) in nodes {
@@ -104,4 +104,27 @@ pub fn graph(
         builder = builder.edge(edge);
     }
     Arc::new(builder.build().unwrap())
+}
+
+#[test]
+fn affected_join_depths_include_root_and_deduplicate_siblings() {
+    use NodeKind::{Join, Normal};
+    let graph = graph(
+        "depths",
+        &[
+            ("start", Normal, None),
+            ("root_join", Join, None),
+            ("group.first", Join, Some("group")),
+            ("group.second", Join, Some("group")),
+        ],
+        &[
+            ("start", "root_join"),
+            ("root_join", "group.first"),
+            ("root_join", "group.second"),
+        ],
+    );
+    let rules = graph.settlement_rules();
+    assert_eq!(rules.affected_scope_depths("start"), &[0, 1]);
+    assert_eq!(rules.affected_scope_depths("root_join"), &[1]);
+    assert!(rules.affected_scope_depths("group.first").is_empty());
 }

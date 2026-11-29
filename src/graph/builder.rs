@@ -4,7 +4,7 @@ use std::{collections::HashMap, sync::Arc};
 
 use super::super::edge::{Edge, EdgeKind};
 use super::super::node::{Node, NodeKey};
-use super::{Graph, GraphNode, SubgraphDescription};
+use super::{Graph, GraphNode, SubgraphDescription, qualified_parent};
 use crate::error::GraphError;
 
 /// 图构建器：注册节点、子图与统一边，组装并静态校验。
@@ -72,14 +72,9 @@ impl<Ctx: Send> GraphBuilder<Ctx> {
         self.node_in_subgraph_with_key(name, node, title, description, None)
     }
 
-    /// 声明子图（对应运行期隔离作用域）。ID 为完整点路径。
-    pub fn subgraph(
-        self,
-        id: impl Into<String>,
-        title: impl Into<String>,
-        parent_id: Option<&str>,
-    ) -> Self {
-        self.subgraph_with(id, title, "", parent_id)
+    /// 声明子图。完整点路径决定父级，例如 `batch.analysis` 的父级为 `batch`。
+    pub fn subgraph(self, id: impl Into<String>, title: impl Into<String>) -> Self {
+        self.subgraph_with(id, title, "")
     }
 
     /// 声明子图并附加说明。
@@ -88,13 +83,14 @@ impl<Ctx: Send> GraphBuilder<Ctx> {
         id: impl Into<String>,
         title: impl Into<String>,
         description: impl Into<String>,
-        parent_id: Option<&str>,
     ) -> Self {
+        let id = id.into();
+        let parent_id = qualified_parent(&id).map(str::to_owned);
         self.subgraphs.push(SubgraphDescription {
-            id: id.into(),
+            id,
             title: title.into(),
             description: description.into(),
-            parent_id: parent_id.map(str::to_owned),
+            parent_id,
         });
         self
     }

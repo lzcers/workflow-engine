@@ -25,7 +25,8 @@
 业务结构体通过 `#[derive(JoinInput)]` 声明槽位（必填/可选完全由结构体定义单一决定，边上无需重复声明 `optional`）：
 
 - 普通字段 `T`：单值必填槽（`MergeMode::Set`，`required = true`）
-- `Option<T>` 或 `#[join(optional)] T`：单值可选槽（`MergeMode::Set`，`required = false`）
+- `Option<T>` 是单值可选槽。类型为 `T` 的边可直接接入，收到贡献后得到 `Some(value)`，缺字段时默认得到 `None`。`Option` 类型别名用 `#[join(optional)]` 标注后也可直接接收 `T`
+- 普通单值字段用 `#[join(optional)]` 允许零份贡献，并用字段或结构体上的 `#[serde(default)]` 或 `#[serde(default = "...")]` 提供缺省值。使用 `with` 或 `deserialize_with` 的可选单值字段也需要 Serde 默认值
 - `#[join(collect)] Vec<T>`：聚合必填槽（`MergeMode::Append`，`required = true`）
 - `#[join(collect, optional)] Vec<T>`：聚合可选槽（`MergeMode::Append`，`required = false`）
 
@@ -38,7 +39,7 @@ JOIN 就绪按**槽位满足度**与**作用域内上游状态**裁决：
 
 ## 子图与对称箭头
 
-- `subgraph name { ... }` 声明运行期隔离作用域，进入时写 `scopes` 表，隔离并发子图实例和 JOIN。
+- `subgraph name { ... }` 声明运行期隔离作用域，进入时写 `scopes` 表，隔离并发子图实例和 JOIN。手写构图时，`.subgraph("batch.stage", "Stage")` 从完整 ID 推导出父级 `batch`，父级也须在图中声明。
 - 四种箭头构成 `单值/列表 × 共享/隔离作用域` 完整 2×2 对称矩阵：
 
 | 箭头 | 分发给目标的输入 | 作用域语义 | 收到空列表时 |

@@ -1,10 +1,11 @@
 //! `#[derive(JoinInput)]` implementation generating typed per-field JOIN slots.
 
 use proc_macro2::TokenStream;
-use quote::{format_ident, quote};
+use quote::{format_ident, quote, quote_spanned};
 use serde_derive_internals::{Ctxt, Derive, ast};
 use syn::{
     Attribute, DeriveInput, GenericArgument, Path, PathArguments, Result, Type, parse_quote,
+    spanned::Spanned,
 };
 
 struct FieldAttr {
@@ -139,52 +140,76 @@ pub fn expand_join_input(input: DeriveInput) -> Result<TokenStream> {
         let field_name = serde_field.attrs.name().deserialize_name();
         let attr = parse_join_attr(&field.attrs)?;
 
-        let (item_ty, slot_ctor, merge_expr, required): (&Type, TokenStream, TokenStream, bool) =
-            if attr.collect {
-                let Some(inner) = unwrap_generic(&field.ty, "Vec") else {
-                    return Err(syn::Error::new_spanned(
-                        &field.ty,
-                        "#[join(collect)] field must have type Vec<T>",
-                    ));
-                };
+        let field_ty = &field.ty;
+        let option_item = unwrap_generic(field_ty, "Option");
+        let optional_set = !attr.collect && (attr.optional || option_item.is_some());
+        let has_default =
+            !serde_field.attrs.default().is_none() || !container.attrs.default().is_none();
+        let required = !attr.optional && !optional_set;
+        // A defaulted field can be a scalar or an alias for Option. In this case
+        // the typed edge target lets rustc resolve the field when wiring the edge.
+        let resolve_at_edge = optional_set && option_item.is_none() && has_default;
+        let (port_ty, slot_ctor, merge_expr) = if attr.collect {
+            let inner = unwrap_generic(field_ty, "Vec").ok_or_else(|| {
+                syn::Error::new_spanned(field_ty, "#[join(collect)] field must have type Vec<T>")
+            })?;
+            (
+                quote!(#inner),
+                quote!(append),
+                quote!(#engine::graph::MergeMode::Append),
+            )
+        } else {
+            let (item, ctor) = if let Some(inner) = option_item {
+                (quote!(#inner), quote!(set))
+            } else if resolve_at_edge {
+                (quote!(#field_ty), quote!(optional))
+            } else if optional_set {
+                // The missing-field check below proves this alias is Option<T>.
                 (
-                    inner,
-                    quote!(append),
-                    quote!(#engine::graph::MergeMode::Append),
-                    !attr.optional,
-                )
-            } else if let Some(inner) = unwrap_generic(&field.ty, "Option") {
-                (inner, quote!(set), quote!(#engine::graph::MergeMode::Set), false)
-            } else {
-                // `#[join(optional)]` 允许用于类型别名（如 `type MaybeX = Option<X>`）或带 `#[serde(default)]` 的字段。
-                (
-                    &field.ty,
+                    quote!(<#field_ty as ::core::iter::IntoIterator>::Item),
                     quote!(set),
-                    quote!(#engine::graph::MergeMode::Set),
-                    !attr.optional,
                 )
+            } else {
+                (quote!(#field_ty), quote!(set))
             };
+            (item, ctor, quote!(#engine::graph::MergeMode::Set))
+        };
+
+        // An absent Set slot leaves the JSON key missing. Without a Serde default,
+        // only Option (including type aliases) provides the implicit None here.
+        let check_missing = if optional_set && !has_default {
+            if serde_field.attrs.deserialize_with().is_some() {
+                return Err(syn::Error::new_spanned(
+                    field,
+                    "an optional JOIN field with a custom deserializer needs a Serde default for missing input",
+                ));
+            }
+            Some(
+                quote_spanned!(field_ty.span()=> let _: &#field_ty = &::core::option::Option::None;),
+            )
+        } else {
+            None
+        };
 
         methods.push(quote! {
             #[allow(dead_code, non_snake_case)]
             #vis const fn #field_ident(
                 &self,
-            ) -> #engine::graph::JoinSlot<#ident #ty_generics, #item_ty> {
+            ) -> #engine::graph::JoinSlot<#ident #ty_generics, #port_ty, #resolve_at_edge> {
                 #engine::graph::JoinSlot::#slot_ctor(#field_name)
             }
         });
-        specs.push(quote! {
-            #engine::graph::SlotSpec::new::<#item_ty>(
+        specs.push(quote! {{
+            #check_missing
+            #engine::graph::SlotSpec::new::<#port_ty>(
                 #field_name,
                 #merge_expr,
                 #required,
             )
-        });
+        }});
     }
 
-    let mut join_where = where_clause
-        .cloned()
-        .unwrap_or_else(|| parse_quote!(where));
+    let mut join_where = where_clause.cloned().unwrap_or_else(|| parse_quote!(where));
     for param in generics.type_params() {
         let param_ident = &param.ident;
         join_where

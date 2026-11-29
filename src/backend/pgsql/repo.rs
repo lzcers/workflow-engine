@@ -154,7 +154,7 @@ impl PgTaskRepo {
         };
 
         let mut lock_keys: Vec<i64> = Vec::with_capacity(depths.len());
-        for d in depths {
+        for &d in depths {
             if d == 0 {
                 lock_keys.push(0);
             } else if let Some(ref c) = chain

@@ -682,11 +682,21 @@ impl Node<Context> for FailOnNegative {
     }
 }
 
+type MaybeCount = Option<u32>;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JoinInput)]
 struct FallbackAndOptionalJoin {
     base: i32,
     fallback_branch: String,
-    optional_branch: Option<i32>,
+    optional_branch: Option<u32>,
+    #[join(optional)]
+    aliased_branch: MaybeCount,
+    #[join(optional)]
+    #[serde(default)]
+    defaulted_alias: MaybeCount,
+    #[join(optional)]
+    #[serde(default)]
+    count: u32,
     /// 必填槽位通过 XOR 条件分支汇聚（槽位驱动就绪的核心正交能力）。
     xor_result: String,
 }
@@ -701,7 +711,7 @@ async fn retry_and_recovery_join(url: &str) {
         nodes {
             start => pass::<i32>(),
             flaky => FailOnNegative,
-            maybe => pass::<i32>(),
+            maybe => pass::<u32>(),
             pos_branch => pass::<i32>(),
             neg_branch => pass::<i32>(),
             joined => JoinNode::<FallbackAndOptionalJoin>::new(),
@@ -713,8 +723,11 @@ async fn retry_and_recovery_join(url: &str) {
             flaky -> joined::fallback_branch |> |v| format!("ok:{v}"),
             flaky -> joined::fallback_branch on_error |> |e| format!("degraded:{}", e.error),
             // Option<i32> 槽位天然可选，边上无需重复声明 optional。
-            start -> maybe when(|v| *v > 0),
+            start -> maybe when(|v| *v > 0) |> |v| u32::try_from(v).unwrap(),
             maybe -> joined::optional_branch,
+            maybe -> joined::aliased_branch,
+            maybe -> joined::defaulted_alias,
+            maybe -> joined::count,
             // XOR-Merge：两条互斥条件分支汇入同一个必填槽 xor_result: String。
             start -> pos_branch when(|v| *v >= 0),
             start -> neg_branch when(|v| *v < 0),
@@ -744,6 +757,9 @@ async fn retry_and_recovery_join(url: &str) {
             base: -1,
             fallback_branch: "degraded:negative input".into(),
             optional_branch: None,
+            aliased_branch: None,
+            defaulted_alias: None,
+            count: 0,
             xor_result: "neg:-1".into(),
         }
     );
@@ -766,6 +782,9 @@ async fn retry_and_recovery_join(url: &str) {
             base: 2,
             fallback_branch: "ok:20".into(),
             optional_branch: Some(2),
+            aliased_branch: Some(2),
+            defaulted_alias: Some(2),
+            count: 2,
             xor_result: "pos:2".into(),
         }
     );

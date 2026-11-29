@@ -16,10 +16,7 @@ use crate::{
     task::{Dispatch, SettlementRules, Successor, Task},
 };
 
-pub use crate::edge::{
-    Arrow, Edge, EdgeError, EdgeKind, EdgeMode, Failed, direct, isolated_direct, isolated_expand,
-    shared_expand,
-};
+pub use crate::edge::{Edge, EdgeError, EdgeKind, EdgeMode, Failed};
 pub use crate::error::GraphError;
 pub use crate::node::{
     JoinInput, JoinNode, JoinSlot, MergeMode, Node, NodeContext, NodeError, NodeKey, NodeKind,

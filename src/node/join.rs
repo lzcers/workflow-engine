@@ -2,7 +2,9 @@
 //!
 //! 业务结构体通过 `#[derive(JoinInput)]` 声明字段槽位：
 //! - 普通字段 `T`：单值必填槽（`MergeMode::Set`，`required = true`，禁止 `->*`）
-//! - `Option<T>` 或 `#[join(optional)] T`：单值可选槽（`MergeMode::Set`，`required = false`，禁止 `->*`）
+//! - `Option<T>`：单值可选槽，缺字段时得到 `None`。类型别名需标注 `#[join(optional)]`。
+//! - 普通字段用 `#[join(optional)]` 声明可选时，缺字段的值来自字段或容器的 Serde 默认值。
+//!   带自定义反序列化函数的可选单值字段也需要默认值。
 //! - `#[join(collect)] Vec<T>`：聚合必填槽（`MergeMode::Append`，`required = true`，允许 `->*`）
 //! - `#[join(collect, optional)] Vec<T>`：聚合可选槽（`MergeMode::Append`，`required = false`，允许 `->*`）
 //!
@@ -28,7 +30,7 @@ pub struct SlotSpec {
     pub merge: MergeMode,
     /// 必填槽位在建图期须有入边覆盖，运行期所有上游终结后须至少收到一次贡献。
     pub required: bool,
-    pub(crate) item_type: TypeFingerprint,
+    pub(crate) port_type: TypeFingerprint,
 }
 
 impl SlotSpec {
@@ -38,7 +40,7 @@ impl SlotSpec {
             key,
             merge,
             required,
-            item_type: TypeFingerprint::of::<T>(),
+            port_type: TypeFingerprint::of::<T>(),
         }
     }
 }
@@ -50,22 +52,22 @@ pub(crate) struct EdgeSlot {
     pub merge: MergeMode,
 }
 
-/// 指向 `In` 中某个字段的编译期强类型槽位句柄，贡献项类型为 `Item`。
-pub struct JoinSlot<In, Item> {
+/// 指向 `In` 中某个字段的强类型槽位。可选单值槽允许用 `T` 为 `Option<T>` 贡献。
+pub struct JoinSlot<In, Field, const OPTIONAL_SET: bool = false> {
     key: &'static str,
     merge: MergeMode,
-    marker: PhantomData<fn(In) -> Item>,
+    marker: PhantomData<fn(In) -> Field>,
 }
 
-impl<In, Item> Copy for JoinSlot<In, Item> {}
-impl<In, Item> Clone for JoinSlot<In, Item> {
+impl<In, Field, const OPTIONAL_SET: bool> Copy for JoinSlot<In, Field, OPTIONAL_SET> {}
+impl<In, Field, const OPTIONAL_SET: bool> Clone for JoinSlot<In, Field, OPTIONAL_SET> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
 impl<In, Item> JoinSlot<In, Item> {
-    /// 单值槽位（`T` 或 `Option<T>`）。
+    /// 单值槽位。
     pub const fn set(key: &'static str) -> Self {
         Self {
             key,
@@ -82,7 +84,20 @@ impl<In, Item> JoinSlot<In, Item> {
             marker: PhantomData,
         }
     }
+}
 
+impl<In, Field> JoinSlot<In, Field, true> {
+    /// 可选单值槽位，按字段的声明类型校验。
+    pub const fn optional(key: &'static str) -> Self {
+        Self {
+            key,
+            merge: MergeMode::Set,
+            marker: PhantomData,
+        }
+    }
+}
+
+impl<In, Field, const OPTIONAL_SET: bool> JoinSlot<In, Field, OPTIONAL_SET> {
     pub const fn key(&self) -> &'static str {
         self.key
     }

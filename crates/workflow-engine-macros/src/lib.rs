@@ -120,14 +120,9 @@ fn register(
                 let name = qualify(parent, &subgraph.name.to_string());
                 let (title, description) =
                     metadata(&subgraph.attributes, &subgraph.name.to_string())?;
-                let owner = if parent.is_empty() {
-                    quote! { None }
-                } else {
-                    quote! { Some(#parent) }
-                };
                 statements.extend(quote! {
                     let __workflow_builder = __workflow_builder.subgraph_with(
-                        #name, #title, #description, #owner
+                        #name, #title, #description
                     );
                 });
                 register(&subgraph.region, &name, keys, statements)?;
@@ -184,10 +179,10 @@ fn wire(
                     let source = resolve(&edge.source, parent, keys)?;
                     let target = resolve(&edge.target, parent, keys)?;
                     let arrow = match edge.arrow {
-                        Arrow::Direct => quote! { #engine::dsl::direct() },
-                        Arrow::IsolatedDirect => quote! { #engine::dsl::isolated_direct() },
-                        Arrow::SharedExpand => quote! { #engine::dsl::shared_expand() },
-                        Arrow::IsolatedExpand => quote! { #engine::dsl::isolated_expand() },
+                        Arrow::Direct => quote! { direct },
+                        Arrow::IsolatedDirect => quote! { isolated },
+                        Arrow::SharedExpand => quote! { expand },
+                        Arrow::IsolatedExpand => quote! { expand_isolated },
                     };
                     let (route, cond) = match &edge.route {
                         Route::Success(c) => (quote! { success_to }, c),
@@ -201,7 +196,7 @@ fn wire(
                     let map_step = edge.transform.as_ref().map(|t| quote! { .map(#t) });
                     statements.extend(quote! {
                         let __workflow_builder = __workflow_builder.edge(
-                            #engine::dsl::Edge::from(&#source).#route(#dst) #when_step #map_step .via(#arrow)
+                            #engine::Edge::from(&#source).#route(#dst) #when_step #map_step .#arrow()
                         );
                     });
                 }

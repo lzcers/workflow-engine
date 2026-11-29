@@ -11,9 +11,6 @@
 //! - `|> f` 在条件命中时按值接收整份载荷，转换一次，再按箭头分发。
 //! - `subgraph name { ... }` 声明隔离作用域子图。
 
-#[doc(hidden)]
-pub use crate::edge::{Edge, direct, isolated_direct, isolated_expand, shared_expand};
-
 /// 声明编译期类型检查的工作流。
 ///
 #[doc = include_str!("../tests/doctests/workflow.md")]

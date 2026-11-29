@@ -50,11 +50,9 @@ pub(crate) struct JoinExternalEntry {
     pub entry_depth: usize,
 }
 
-/// JOIN 的作用域深度、必填槽位、可选聚合槽位、外部入口与全部反向可达上游，在图构建后固定。
+/// JOIN 的必填槽位、可选聚合槽位、外部入口与全部反向可达上游，在图构建后固定。
 #[derive(Debug, Clone)]
 pub(crate) struct JoinRule {
-    #[cfg(feature = "pg")]
-    pub scope_depth: usize,
     pub required_slots: Vec<String>,
     /// 未收到贡献时需预置为空数组 `[]` 的可选聚合槽位（`#[join(collect, optional)]`）。
     pub optional_append_slots: Vec<String>,
@@ -66,30 +64,16 @@ pub(crate) struct JoinRule {
 #[derive(Debug, Default, Clone)]
 pub(crate) struct SettlementRules {
     pub join_rules: HashMap<Arc<str>, JoinRule>,
-    /// 每个节点结算时可能影响的 JOIN 节点名列表（用于精细锁粒度与无 JOIN 短路）。
-    pub affected_joins: HashMap<Arc<str>, Vec<Arc<str>>>,
+    /// 按源节点索引的目标 JOIN 作用域深度，升序去重；根作用域深度为 0。
+    pub affected_scope_depths: HashMap<Arc<str>, Vec<usize>>,
 }
 
 impl SettlementRules {
-    pub(crate) fn affected_joins_for(&self, node: &str) -> &[Arc<str>] {
-        self.affected_joins
+    pub(crate) fn affected_scope_depths(&self, node: &str) -> &[usize] {
+        self.affected_scope_depths
             .get(node)
             .map(Vec::as_slice)
             .unwrap_or(&[])
-    }
-
-    /// 返回结算 `node` 时可能影响的既有作用域深度（升序去重，供 PG 精细 advisory lock 使用）。
-    #[cfg(feature = "pg")]
-    pub(crate) fn affected_scope_depths(&self, node: &str) -> Vec<usize> {
-        let mut depths: Vec<usize> = self
-            .affected_joins_for(node)
-            .iter()
-            .filter_map(|join_name| self.join_rules.get(join_name.as_ref()))
-            .map(|rule| rule.scope_depth)
-            .collect();
-        depths.sort_unstable();
-        depths.dedup();
-        depths
     }
 }
 

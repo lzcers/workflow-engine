@@ -374,8 +374,8 @@ fn nested_subgraphs_and_dynamic_conditional_join() {
 
     // 命令式子图与条件边对称校验（多条命令式 when 边可共写同一必填 Set 槽位）
     let builder = Graph::builder("dynamic", "Dynamic", Ctx)
-        .subgraph("s1", "Stage 1", None)
-        .subgraph("s2", "Stage 2", None);
+        .subgraph("s1", "Stage 1")
+        .subgraph("s2", "Stage 2");
     let (builder, s1_a) =
         builder.node_in_subgraph_with_key("s1.a", PassThrough, "a", "", Some("s1"));
     let (builder, s1_b) =
@@ -405,6 +405,12 @@ fn nested_subgraphs_and_dynamic_conditional_join() {
         .unwrap();
     assert_eq!(dynamic.subgraph_path("s1.a").unwrap(), ["s1"]);
     assert_eq!(dynamic.subgraph_path("s2.b").unwrap(), ["s2"]);
+    assert!(matches!(
+        Graph::builder("orphan", "Orphan", Ctx)
+            .subgraph("s1.child", "Child")
+            .build(),
+        Err(GraphError::UnknownSubgraph(parent)) if parent == "s1"
+    ));
 }
 
 #[test]
@@ -503,4 +509,37 @@ async fn join_slots_use_serde_deserialization_names() {
     assert_eq!(input, json!({"firstValue": 1, "input": 1, "type": 1}));
     let output = graph.execute("join", &mut Ctx, input).await.unwrap();
     assert_eq!(output, json!({"FIRST_VALUE": 1, "output": 1, "TYPE": 1}));
+}
+
+#[test]
+fn optional_set_slots_follow_serde_missing_field_rules() {
+    type MaybeCount = Option<u32>;
+    #[derive(Serialize, Deserialize, JoinInput)]
+    struct Counts {
+        #[join(optional)]
+        aliased: MaybeCount,
+        #[join(optional)]
+        #[serde(default = "default_count")]
+        count: u32,
+    }
+    fn default_count() -> u32 {
+        7
+    }
+    let counts: Counts = serde_json::from_value(serde_json::json!({})).unwrap();
+    assert!(Counts::slot_specs().iter().all(|slot| !slot.required));
+    assert_eq!((counts.aliased, counts.count), (None, 7));
+
+    #[derive(Default, Serialize, Deserialize, JoinInput)]
+    #[serde(default)]
+    struct Totals {
+        required_count: u32,
+        #[join(optional)]
+        #[serde(deserialize_with = "Deserialize::deserialize")]
+        optional_count: u32,
+    }
+    let specs = Totals::slot_specs();
+    assert!(specs[0].required);
+    assert!(!specs[1].required);
+    let totals: Totals = serde_json::from_value(serde_json::json!({})).unwrap();
+    assert_eq!(totals.optional_count, 0);
 }

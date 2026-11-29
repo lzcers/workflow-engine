@@ -55,7 +55,7 @@ pub(crate) async fn enqueue_fanouts_and_advance<Tx: BackendTx>(
     rules: &SettlementRules,
     preloaded_chain: Option<Vec<ScopeRecord>>,
 ) -> Result<bool, StorageError> {
-    let has_affected_joins = !rules.affected_joins_for(source.name).is_empty();
+    let has_affected_joins = !rules.affected_scope_depths(source.name).is_empty();
     let has_fanouts = fanouts.iter().any(|p| !p.inputs.is_empty());
     let mut created_pending = false;
     let mut touched_join = false;

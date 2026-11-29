@@ -47,7 +47,7 @@ impl<Ctx> Graph<Ctx> {
         }
 
         let mut join_rules = HashMap::new();
-        let mut affected_joins: HashMap<Arc<str>, Vec<Arc<str>>> = HashMap::new();
+        let mut affected_scope_depths: HashMap<Arc<str>, Vec<usize>> = HashMap::new();
 
         for (name, entry) in &self.nodes {
             let Some(specs) = &entry.slots else {
@@ -55,20 +55,20 @@ impl<Ctx> Graph<Ctx> {
             };
             let rule = self.build_join_rule(name, &entry.scope_path, specs, &incoming_all);
             for upstream in &rule.upstreams {
-                affected_joins
+                affected_scope_depths
                     .entry(Arc::from(upstream.as_str()))
                     .or_default()
-                    .push(name.clone());
+                    .push(entry.scope_path.len());
             }
             join_rules.insert(name.clone(), rule);
         }
-        for joins in affected_joins.values_mut() {
-            joins.sort();
-            joins.dedup();
+        for depths in affected_scope_depths.values_mut() {
+            depths.sort_unstable();
+            depths.dedup();
         }
         SettlementRules {
             join_rules,
-            affected_joins,
+            affected_scope_depths,
         }
     }
 
@@ -133,8 +133,6 @@ impl<Ctx> Graph<Ctx> {
         upstreams.sort();
 
         JoinRule {
-            #[cfg(feature = "pg")]
-            scope_depth: target_scope.len(),
             required_slots,
             optional_append_slots,
             external_entries,

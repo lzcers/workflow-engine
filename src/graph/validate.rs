@@ -88,15 +88,15 @@ impl<Ctx> Graph<Ctx> {
                             detail: format!("slot `{}` merge mode mismatch", edge_slot.key),
                         });
                     }
-                    if !writable(edge.dst_type(), spec.item_type) {
+                    if !writable(edge.dst_type(), spec.port_type) {
                         return Err(GraphError::InvalidEdge {
                             src: src.to_owned(),
                             dst: dst.to_owned(),
                             detail: format!(
-                                "slot `{}` contribution type {} does not match {}",
+                                "slot `{}` target type {} does not match {}",
                                 edge_slot.key,
                                 edge.dst_type().name(),
-                                spec.item_type.name()
+                                spec.port_type.name()
                             ),
                         });
                     }

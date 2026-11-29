@@ -6,12 +6,11 @@
 //!    普通目标传节点，JOIN 目标传 `(节点, 槽位)`。
 //! 3. 过滤与转换：可选 `.when(pred)` 与 `.map(transform)`
 //! 4. 分发箭头（`1|N × Shared|Isolated` 完整 2×2 对称矩阵）：
-//!    - `->`（[`direct`] / `.direct()`）：单值，共享作用域
-//!    - `->!`（[`isolated_direct`] / `.isolated()`）：单值，建立独立子图作用域
-//!    - `->*`（[`shared_expand`] / `.expand()`）：展开 `Vec<T>`，共享作用域
-//!    - `->+`（[`isolated_expand`] / `.expand_isolated()`）：展开 `Vec<T>`，每项建立独立子图作用域
+//!    - `->`（`.direct()`）：单值，共享作用域
+//!    - `->!`（`.isolated()`）：单值，建立独立子图作用域
+//!    - `->*`（`.expand()`）：展开 `Vec<T>`，共享作用域
+//!    - `->+`（`.expand_isolated()`）：展开 `Vec<T>`，每项建立独立子图作用域
 
-mod arrow;
 mod builder;
 mod planner;
 
@@ -20,11 +19,33 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub use arrow::{Arrow, EdgeMode, direct, isolated_direct, isolated_expand, shared_expand};
-
 use planner::EdgePlanner;
 
 use crate::node::{EdgeSlot, NodeError, TypeFingerprint};
+
+/// 边的路由与分发模式（单值/列表 × 共享/隔离作用域的完整 2×2 对称矩阵）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EdgeMode {
+    /// `->` 整份传递一个目标输入（共享作用域）。
+    Direct,
+    /// `->!` 整份传递一个目标输入（进入独立新子图作用域）。
+    IsolatedDirect,
+    /// `->*` 共享作用域展开列表。
+    SharedExpand,
+    /// `->+` 按列表元素建立独立子图作用域。
+    IsolatedExpand,
+}
+
+impl EdgeMode {
+    pub const fn is_isolated(self) -> bool {
+        matches!(self, Self::IsolatedDirect | Self::IsolatedExpand)
+    }
+
+    pub const fn is_expand(self) -> bool {
+        matches!(self, Self::SharedExpand | Self::IsolatedExpand)
+    }
+}
 
 /// 失败边的统一源载荷：与成功边的 `Src::Out` 对称，同时携带失败节点的原始输入与错误详情。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

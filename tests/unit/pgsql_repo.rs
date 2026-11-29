@@ -94,10 +94,8 @@ impl PgTaskRepo {
             };
             let mut single_rules = rules.clone();
             single_rules
-                .affected_joins
-                .entry(Arc::from(task.name.as_str()))
-                .or_default()
-                .push(Arc::from(task.name.as_str()));
+                .affected_scope_depths
+                .insert(Arc::from(task.name.as_str()), vec![path.len()]);
             enqueue_fanouts_and_advance(
                 &mut PgTx(&mut tx),
                 &source,

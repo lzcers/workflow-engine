@@ -83,3 +83,28 @@ let _ = workflow!(
     edges {}
 );
 ```
+
+可选的普通单值字段需要 Serde 默认值。以下声明在派生时失败。
+
+```compile_fail,E0308
+use serde::{Deserialize, Serialize};
+use workflow_engine::JoinInput;
+#[derive(Serialize, Deserialize, JoinInput)]
+struct Summary {
+    id: u32,
+    #[join(optional)]
+    count: u32,
+}
+```
+
+给可选字段指定自定义反序列化函数时，也需要声明缺字段默认值。
+
+```compile_fail
+use serde::{Deserialize, Serialize};
+use workflow_engine::JoinInput;
+#[derive(Serialize, Deserialize, JoinInput)]
+struct Summary {
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    count: Option<u32>,
+}
+```
