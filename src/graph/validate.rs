@@ -5,8 +5,8 @@ use std::collections::{HashMap, HashSet};
 use serde_json::Value;
 
 use super::{
-    EdgeKind, EdgeMode, Graph, MergeMode, NodeKind, SlotSpec, SubgraphDescription,
-    qualified_parent, subgraph_path,
+    EdgeKind, EdgeMode, Graph, MergeMode, NodeKind, SubgraphDescription, qualified_parent,
+    subgraph_path,
 };
 use crate::{error::GraphError, node::TypeFingerprint};
 
@@ -22,23 +22,25 @@ impl<Ctx> Graph<Ctx> {
         }
         self.validate_subgraphs()?;
 
-        let mut join_specs: HashMap<&str, Vec<SlotSpec>> = HashMap::new();
-        for (name, entry) in &self.nodes {
-            if let Some(specs) = entry.node.slots() {
-                let mut keys = HashSet::new();
-                for spec in &specs {
-                    if !keys.insert(spec.key) {
-                        return Err(GraphError::InvalidJoin {
-                            node: name.to_string(),
-                            detail: format!("duplicate slot `{}`", spec.key),
-                        });
-                    }
+        let mut joins: Vec<_> = self
+            .nodes
+            .iter()
+            .filter_map(|(name, entry)| Some((name.as_ref(), entry.slots.as_deref()?)))
+            .collect();
+        joins.sort_unstable_by_key(|(name, _)| *name);
+        for &(name, specs) in &joins {
+            let mut keys = HashSet::new();
+            for spec in specs {
+                if !keys.insert(spec.key) {
+                    return Err(GraphError::InvalidJoin {
+                        node: name.to_owned(),
+                        detail: format!("duplicate slot `{}`", spec.key),
+                    });
                 }
-                join_specs.insert(name.as_ref(), specs);
             }
         }
 
-        let mut covered_slots: HashMap<(&str, &str), usize> = HashMap::new();
+        let mut covered_slots = HashSet::new();
 
         for edge in self.success_edges.iter().chain(&self.failure_edges) {
             let src = edge.src();
@@ -61,7 +63,7 @@ impl<Ctx> Graph<Ctx> {
                 });
             }
 
-            match (join_specs.get(dst), edge.slot()) {
+            match (dst_node.slots.as_deref(), edge.slot()) {
                 (Some(_), None) => {
                     return Err(GraphError::InvalidEdge {
                         src: src.to_owned(),
@@ -108,7 +110,7 @@ impl<Ctx> Graph<Ctx> {
                             ),
                         });
                     }
-                    *covered_slots.entry((dst, spec.key)).or_insert(0) += 1;
+                    covered_slots.insert((dst, spec.key));
                 }
                 (None, Some(edge_slot)) => {
                     return Err(GraphError::InvalidEdge {
@@ -136,11 +138,9 @@ impl<Ctx> Graph<Ctx> {
             }
         }
 
-        let mut join_names: Vec<&str> = join_specs.keys().copied().collect();
-        join_names.sort_unstable();
-        for name in join_names {
-            for spec in &join_specs[name] {
-                if spec.required && !covered_slots.contains_key(&(name, spec.key)) {
+        for (name, specs) in joins {
+            for spec in specs {
+                if spec.required && !covered_slots.contains(&(name, spec.key)) {
                     return Err(GraphError::InvalidJoin {
                         node: name.to_owned(),
                         detail: format!("missing incoming edge for required slot `{}`", spec.key),
@@ -223,7 +223,7 @@ impl<Ctx> Graph<Ctx> {
     }
 }
 
-pub(super) fn validate_subgraph_desc(desc: &SubgraphDescription) -> Result<(), GraphError> {
+fn validate_subgraph_desc(desc: &SubgraphDescription) -> Result<(), GraphError> {
     if desc.id.is_empty() || desc.title.trim().is_empty() {
         return Err(GraphError::EmptySubgraphMetadata);
     }
@@ -236,7 +236,7 @@ pub(super) fn validate_subgraph_desc(desc: &SubgraphDescription) -> Result<(), G
     Ok(())
 }
 
-pub(super) fn validate_node_owner(id: &str, subgraph: Option<&str>) -> Result<(), GraphError> {
+fn validate_node_owner(id: &str, subgraph: Option<&str>) -> Result<(), GraphError> {
     if subgraph.is_some() && qualified_parent(id) != subgraph {
         return Err(GraphError::InvalidQualification {
             kind: "node",

@@ -6,7 +6,8 @@ use super::super::test_support::connect_test;
 use super::{PgTaskRepo, PgTx, TaskRow, scope};
 use crate::backend::task_fixture::{TaskSeed, join_plan, plan, scoped_plan};
 use crate::backend::{
-    BUDGET_EXHAUSTED_ERR, LEASE_EXPIRED_ERR, ROW_COLS, common::enqueue_fanouts_and_advance,
+    BUDGET_EXHAUSTED_ERR, LEASE_EXPIRED_ERR, ROW_COLS,
+    common::{BackendTx, enqueue_fanouts_and_advance},
 };
 use crate::error::StorageError;
 use crate::graph::{
@@ -142,7 +143,7 @@ async fn submitting_entries_allocates_independent_runs_and_persists_their_inputs
     let workflow_id = "enqueue-runs";
     let pool = db.pool();
     let graph = build_graph(workflow_id, &[("root", Normal, None)], &[]);
-    let task = graph.describe().task("root", json!({"input": 1})).unwrap();
+    let task = graph.task("root", json!({"input": 1})).unwrap();
     let database = crate::Database::from(pool.clone());
     let first = database.submit(task.clone()).await.unwrap();
     let second = database.submit(task.clone()).await.unwrap();
@@ -177,7 +178,7 @@ async fn submitted_tasks_follow_workflow_and_claim_attempt() {
     );
     let mut tx = pool.begin().await.unwrap();
     use crate::Database;
-    let task = graph.describe().task("analysis.entry", json!(1)).unwrap();
+    let task = graph.task("analysis.entry", json!(1)).unwrap();
     let submitted = Database::in_transaction(&mut tx)
         .submit(task)
         .await
@@ -987,6 +988,71 @@ async fn tasks_without_joins_can_settle_independently_in_the_same_run() {
     let rows = repo.list_all(workflow_id).await.unwrap();
     assert_eq!(rows[0].status, TaskStatus::Failed);
     assert_eq!(rows[1].status, TaskStatus::Succeeded);
+}
+
+#[tokio::test]
+async fn stale_join_transitions_preserve_a_newer_claim_and_terminal_result() {
+    let Some(database) = connect_test().await else {
+        return;
+    };
+    let id = "stale-join-transitions";
+    let graph = build_graph(
+        id,
+        &[
+            ("source", Normal, None),
+            ("a", Join, None),
+            ("b", Join, None),
+        ],
+        &[("source", "a"), ("source", "b")],
+    );
+    let repo = PgTaskRepo::new(database.pool().clone());
+    let source = seed(&repo, &graph, "source", None).await;
+    let a = seed(&repo, &graph, "a", Some(source.run_id)).await;
+    let b = seed(&repo, &graph, "b", Some(source.run_id)).await;
+
+    let mut stale = database.pool().begin().await.unwrap();
+    let (snapshot, _) = PgTx(&mut stale)
+        .load_run_snapshot(id, source.run_id)
+        .await
+        .unwrap();
+    let mut collecting: Vec<_> = snapshot
+        .iter()
+        .filter(|task| task.status == TaskStatus::Collecting)
+        .map(|task| task.task_id)
+        .collect();
+    collecting.sort_unstable();
+    assert_eq!(collecting, [a.task_id, b.task_id]);
+
+    let source = repo.claim_many(id, 1).await.unwrap().remove(0);
+    let fanouts =
+        ["a", "b"].map(|name| join_plan(name, "source", MergeMode::Append, vec![json!(1)]));
+    repo.settle_success(&source, &json!(1), &fanouts, graph.settlement_rules())
+        .await
+        .unwrap();
+    let claimed = repo.claim_many(id, 2).await.unwrap();
+    let done = claimed
+        .iter()
+        .find(|task| task.task_id == b.task_id)
+        .unwrap();
+    repo.settle_success(done, &json!(2), &[], graph.settlement_rules())
+        .await
+        .unwrap();
+
+    PgTx(&mut stale)
+        .fail_joins(id, &[(a.task_id, "stale verdict")])
+        .await
+        .unwrap();
+    PgTx(&mut stale)
+        .mark_joins_pending(id, &[b.task_id])
+        .await
+        .unwrap();
+    stale.commit().await.unwrap();
+    let running = repo.get(id, a.task_id).await.unwrap().unwrap();
+    assert_eq!(running.status, TaskStatus::Running);
+    assert!(running.lease_until.is_some());
+    let completed = repo.get(id, b.task_id).await.unwrap().unwrap();
+    assert_eq!(completed.status, TaskStatus::Succeeded);
+    assert_eq!(completed.output, Some(json!(2)));
 }
 
 #[tokio::test]

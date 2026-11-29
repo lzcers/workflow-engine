@@ -226,7 +226,7 @@ impl<'c> BackendTx for SqliteTx<'_, 'c> {
                 "UPDATE tasks
                  SET status = 'failed', error = ?3,
                      lease_until = NULL, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-                 WHERE workflow_id = ?1 AND task_id IN (SELECT value FROM json_each(?2))",
+                 WHERE workflow_id = ?1 AND status = 'collecting' AND task_id IN (SELECT value FROM json_each(?2))",
             )
             .bind(workflow_id)
             .bind(Json(&ids))
@@ -245,7 +245,7 @@ impl<'c> BackendTx for SqliteTx<'_, 'c> {
         sqlx::query(
             "UPDATE tasks
              SET status = 'pending', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-             WHERE workflow_id = ?1 AND task_id IN (SELECT value FROM json_each(?2))",
+             WHERE workflow_id = ?1 AND status = 'collecting' AND task_id IN (SELECT value FROM json_each(?2))",
         )
         .bind(workflow_id)
         .bind(Json(task_ids))

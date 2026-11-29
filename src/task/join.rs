@@ -2,7 +2,7 @@
 //!
 //! 裁决规则：
 //! 1. **实时失败传播**：匹配到的外部入口或本作用域（含后代）内**本轮**存在 `failed` 上游 → 立即级联失败；
-//! 2. **活跃上游等待**：匹配到的外部入口或本作用域（含后代）内仍有上游处于活跃态（`pending`/`collecting`/`running`，排除自身）→ 继续等待；
+//! 2. **活跃上游等待**：等待实际匹配的活跃任务。只互相等待、没有其它阻塞者的一组 collecting JOIN 以循环等待失败；
 //! 3. **槽位终态验收**：所有上游终结后，逐个检查 `rule.required_slots` 是否均已收到贡献（存在于 `contributed_slots`）→
 //!    任一必填槽缺失则立即标 `failed`，全部满足则转 `pending` 并物化 `Append` 槽位。
 
@@ -11,10 +11,13 @@ use std::{
     sync::Arc,
 };
 
+use petgraph::{algo::kosaraju_scc, graphmap::DiGraphMap};
+
 use super::{JoinRule, TaskStatus};
 
 const UPSTREAM_FAILED_ERR: &str = "upstream dependency failed";
 const UPSTREAM_UNSATISFIED_ERR: &str = "upstream dependency did not contribute";
+const JOIN_WAIT_CYCLE_ERR: &str = "cyclic JOIN dependency";
 
 /// 参与 JOIN 判定的最小任务快照（不搬运普通任务的 `input_json`）。
 #[derive(Debug, Clone)]
@@ -43,7 +46,8 @@ pub(crate) struct JoinTransitions {
 }
 
 enum Verdict {
-    Waiting,
+    WaitingOnWork,
+    WaitingOnJoins(Vec<usize>),
     Ready,
     Failed(&'static str),
 }
@@ -185,45 +189,36 @@ impl<'a> RunIndex<'a> {
         let cutoff = self.failure_cutoff(join_task, tasks, statuses);
         self.ensure_local_scopes(join_task.scope_id);
         let local_scopes = &self.local_scopes_cache[&join_task.scope_id];
+        let local_upstreams = rule
+            .upstreams
+            .iter()
+            .filter_map(|name| self.tasks_by_name.get(name.as_str()))
+            .flatten()
+            .copied()
+            .filter(|&idx| idx != join_idx && local_scopes.contains(&tasks[idx].scope_id));
 
         // 1) 实时失败传播：外部入口或本作用域内本轮上游失败则立即级联失败。
         if matched_entries
             .iter()
             .any(|&idx| statuses[idx] == TaskStatus::Failed)
+            || local_upstreams
+                .clone()
+                .any(|idx| tasks[idx].task_id > cutoff && statuses[idx] == TaskStatus::Failed)
         {
             return Verdict::Failed(UPSTREAM_FAILED_ERR);
         }
-        if rule.upstreams.iter().any(|upstream| {
-            self.tasks_by_name
-                .get(upstream.as_str())
-                .is_some_and(|indices| {
-                    indices.iter().any(|&idx| {
-                        idx != join_idx
-                            && tasks[idx].task_id > cutoff
-                            && statuses[idx] == TaskStatus::Failed
-                            && local_scopes.contains(&tasks[idx].scope_id)
-                    })
-                })
-        }) {
-            return Verdict::Failed(UPSTREAM_FAILED_ERR);
-        }
 
-        // 2) 上游活跃检查：仍有任务在途（pending/collecting/running）则继续等待。
-        if matched_entries.iter().any(|&idx| statuses[idx].is_active()) {
-            return Verdict::Waiting;
+        // 2) 仍有可运行的上游时继续等待。否则记录具体阻塞 JOIN 的快照下标。
+        let mut blockers = Vec::new();
+        for idx in matched_entries.into_iter().chain(local_upstreams) {
+            match statuses[idx] {
+                TaskStatus::Pending | TaskStatus::Running => return Verdict::WaitingOnWork,
+                TaskStatus::Collecting => blockers.push(idx),
+                _ => {}
+            }
         }
-        if rule.upstreams.iter().any(|upstream| {
-            self.tasks_by_name
-                .get(upstream.as_str())
-                .is_some_and(|indices| {
-                    indices.iter().any(|&idx| {
-                        idx != join_idx
-                            && statuses[idx].is_active()
-                            && local_scopes.contains(&tasks[idx].scope_id)
-                    })
-                })
-        }) {
-            return Verdict::Waiting;
+        if !blockers.is_empty() {
+            return Verdict::WaitingOnJoins(blockers);
         }
 
         // 3) 所有上游均已终结：按必填槽位是否收到有效贡献做终态裁决。
@@ -233,6 +228,23 @@ impl<'a> RunIndex<'a> {
             }
         }
         Verdict::Ready
+    }
+}
+
+/// 有边指向分量外的 JOIN 时，等待其执行、失败或下一轮结算。
+fn fail_closed_cycles(waits: &DiGraphMap<usize, ()>, failed: &mut Vec<(usize, &'static str)>) {
+    for component in kosaraju_scc(waits) {
+        if component.len() < 2 {
+            continue;
+        }
+        let members: HashSet<_> = component.iter().copied().collect();
+        if component.iter().all(|&idx| {
+            waits
+                .neighbors(idx)
+                .all(|blocker| members.contains(&blocker))
+        }) {
+            failed.extend(component.into_iter().map(|idx| (idx, JOIN_WAIT_CYCLE_ERR)));
+        }
     }
 }
 
@@ -253,6 +265,7 @@ pub(crate) fn advance_joins(
     loop {
         let mut newly_failed = Vec::new();
         let mut ready = Vec::new();
+        let mut waits = DiGraphMap::new();
         for (idx, task) in tasks.iter().enumerate() {
             if statuses[idx] != TaskStatus::Collecting {
                 continue;
@@ -263,8 +276,16 @@ pub(crate) fn advance_joins(
             match index.evaluate(idx, rule, tasks, &statuses) {
                 Verdict::Failed(reason) => newly_failed.push((idx, reason)),
                 Verdict::Ready => ready.push((task.task_id, task.name.clone())),
-                Verdict::Waiting => {}
+                Verdict::WaitingOnJoins(blockers) => {
+                    for blocker in blockers {
+                        waits.add_edge(idx, blocker, ());
+                    }
+                }
+                Verdict::WaitingOnWork => {}
             }
+        }
+        if newly_failed.is_empty() && waits.edge_count() > 0 {
+            fail_closed_cycles(&waits, &mut newly_failed);
         }
         if newly_failed.is_empty() {
             transitions.ready = ready;

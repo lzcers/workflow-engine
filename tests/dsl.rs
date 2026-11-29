@@ -332,7 +332,8 @@ fn nested_subgraphs_and_dynamic_conditional_join() {
         }
     }
     .unwrap();
-    let description = graph.describe();
+    let mut description = graph.describe();
+    description.validate_subgraphs().unwrap();
     assert_eq!(description.subgraphs.len(), 2);
 
     let analysis = description
@@ -342,6 +343,11 @@ fn nested_subgraphs_and_dynamic_conditional_join() {
         .unwrap();
     assert_eq!(analysis.parent_id.as_deref(), Some("batch"));
     assert_eq!(analysis.description, "隔离计算子图");
+    description.edges[0].target = "unregistered".into();
+    assert_eq!(
+        description.validate_subgraphs(),
+        Err(GraphError::UnknownNode("unregistered".into()))
+    );
     assert_eq!(
         graph.subgraph_path("batch.analysis.signal").unwrap(),
         ["batch", "batch.analysis"]
@@ -402,54 +408,32 @@ fn nested_subgraphs_and_dynamic_conditional_join() {
 }
 
 #[test]
-fn described_entry_checks_only_its_declared_scope_chain() {
-    let mut description = workflow! {
+fn graph_tasks_validate_input_and_resolve_scopes() {
+    let graph = workflow! {
         workflow_id: "entries";
         title: "Entries";
         context: Ctx;
-        nodes { root => PassThrough }
+        nodes { root => Values }
         subgraph outer {
-            subgraph inner { nodes { leaf => PassThrough } }
+            subgraph inner { nodes { leaf => Values } }
         }
         edges { root -> outer.inner.leaf }
     }
-    .unwrap()
-    .describe();
+    .unwrap();
     let leaf = "outer.inner.leaf";
-    let input = serde_json::Value::Null;
-
-    description.edges[0].target = "unregistered".into();
-    assert!(description.validate_subgraphs().is_err());
+    let input = serde_json::json!([42]);
     assert_eq!(
-        description.task(leaf, input.clone()).unwrap().subgraph_path,
+        graph.task(leaf, input.clone()).unwrap().subgraph_path,
         ["outer", "outer.inner"]
     );
-
-    let duplicate = description
-        .nodes
-        .iter()
-        .find(|node| node.id == leaf)
-        .unwrap()
-        .clone();
-    description.nodes.push(duplicate);
-    assert!(description.task(leaf, input.clone()).is_err());
-    description.nodes.pop();
-    description.subgraphs.push(description.subgraphs[0].clone());
-    assert!(description.task(leaf, input.clone()).is_err());
-    description.subgraphs.pop();
-    description.subgraphs[0].parent_id = Some("outer.inner".into());
-    assert!(description.task(leaf, input.clone()).is_err());
-    description.subgraphs.remove(0);
-    assert!(description.task(leaf, input.clone()).is_err());
-    assert!(
-        description
-            .task("root", input.clone())
-            .unwrap()
-            .subgraph_path
-            .is_empty()
-    );
+    let root = graph.task("root", input.clone()).unwrap();
+    assert!(root.subgraph_path.is_empty());
     assert!(matches!(
-        description.task("unknown", input),
+        graph.task(leaf, serde_json::json!(42)),
+        Err(workflow_engine::EngineError::Input(_))
+    ));
+    assert!(matches!(
+        graph.task("unknown", input),
         Err(workflow_engine::EngineError::UnknownNode(_))
     ));
 }
@@ -483,4 +467,40 @@ fn isolated_arrows_require_an_explicit_subgraph_boundary() {
         edges { source ->+ target }
     };
     assert!(matches!(result, Err(GraphError::InvalidEdge { .. })));
+}
+
+#[tokio::test]
+async fn join_slots_use_serde_deserialization_names() {
+    use serde_json::{Map, Value, json};
+
+    #[derive(Serialize, Deserialize, JoinInput)]
+    #[serde(rename_all(serialize = "SCREAMING_SNAKE_CASE", deserialize = "camelCase"))]
+    struct Renamed {
+        first_value: Value,
+        #[serde(rename(serialize = "output", deserialize = "input"))]
+        second_value: Value,
+        r#type: Value,
+        #[serde(skip)]
+        _unused: usize,
+    }
+
+    let graph = workflow! {
+        workflow_id: "serde-join";
+        title: "Renamed slots";
+        context: Ctx;
+        nodes { source => PassThrough, join => JoinNode::<Renamed>::new() }
+        edges { source -> join::first_value, source -> join::second_value, source -> join::r#type }
+    }
+    .unwrap();
+    let mut input = Map::new();
+    for plan in graph.plan_success("source", &json!(1)).unwrap() {
+        let Dispatch::Join { key, .. } = plan.dispatch else {
+            panic!("expected a JOIN slot")
+        };
+        input.insert(key.to_owned(), plan.inputs.into_iter().next().unwrap());
+    }
+    let input = Value::Object(input);
+    assert_eq!(input, json!({"firstValue": 1, "input": 1, "type": 1}));
+    let output = graph.execute("join", &mut Ctx, input).await.unwrap();
+    assert_eq!(output, json!({"FIRST_VALUE": 1, "output": 1, "TYPE": 1}));
 }

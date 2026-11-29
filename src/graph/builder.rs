@@ -112,6 +112,7 @@ impl<Ctx: Send> GraphBuilder<Ctx> {
         self.nodes.push((
             name.clone(),
             GraphNode {
+                slots: node.slots(),
                 node: Box::new(node),
                 title: title.into(),
                 description: description.into(),

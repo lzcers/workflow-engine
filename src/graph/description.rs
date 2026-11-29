@@ -3,12 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::{
-    Edge, EdgeKind, EdgeMode, Graph, NodeKind, Trigger, subgraph_path,
-    validate::{validate_node_owner, validate_subgraph_desc, validate_subgraphs},
-};
-use crate::{
-    error::{EngineError, GraphError},
-    task::Task,
+    Edge, EdgeKind, EdgeMode, Graph, GraphError, NodeKind, Trigger, validate::validate_subgraphs,
 };
 
 /// 已构建执行图的可序列化拓扑。节点按 ID 排序，边按成功/失败及各自注册顺序输出。
@@ -122,40 +117,6 @@ fn describe_edge(index: usize, edge: &Edge) -> EdgeDescription {
 }
 
 impl GraphDescription {
-    /// 从图描述构造可直接提交的入口任务，并解析其子图作用域路径。
-    pub fn task(&self, entry: &str, input: serde_json::Value) -> Result<Task, EngineError> {
-        let mut entries = self.nodes.iter().filter(|node| node.id == entry);
-        let node = entries
-            .next()
-            .ok_or_else(|| EngineError::UnknownNode(entry.to_owned()))?;
-        if entries.next().is_some() {
-            return Err(EngineError::InvalidGraph(GraphError::DuplicateNode(
-                entry.to_owned(),
-            )));
-        }
-        let mut task = Task::new(&self.workflow_id, entry, input);
-        task.subgraph_path = self.entry_path(node).map_err(EngineError::InvalidGraph)?;
-        Ok(task)
-    }
-
-    fn entry_path(&self, node: &NodeDescription) -> Result<Vec<String>, GraphError> {
-        let mut path = Vec::new();
-        let owner = node.subgraph_id.as_deref();
-        validate_node_owner(&node.id, owner)?;
-        for id in subgraph_path(owner) {
-            let mut groups = self.subgraphs.iter().filter(|group| group.id == id);
-            let group = groups
-                .next()
-                .ok_or_else(|| GraphError::UnknownSubgraph(id.to_owned()))?;
-            if groups.next().is_some() {
-                return Err(GraphError::DuplicateSubgraph(id.to_owned()));
-            }
-            validate_subgraph_desc(group)?;
-            path.push(id.to_owned());
-        }
-        Ok(path)
-    }
-
     /// 校验静态归属以及隔离边（`->!` / `->+`）的子图边界。
     pub fn validate_subgraphs(&self) -> Result<(), GraphError> {
         let nodes = self.nodes.iter().map(|node| {

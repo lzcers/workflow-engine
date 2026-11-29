@@ -1249,10 +1249,7 @@ async fn transactional_submit_and_reclaim_within_a_workflow() {
     let other_id = "published-other";
     let declared = make_graph(id, &nodes, &edges);
     let rules = declared.settlement_rules();
-    let task = declared
-        .describe()
-        .task("analysis.entry", json!(42))
-        .unwrap();
+    let task = declared.task("analysis.entry", json!(42)).unwrap();
     let first = SqliteTaskRepo::new(pool.clone());
     let replacement = SqliteTaskRepo::new(pool.clone());
 

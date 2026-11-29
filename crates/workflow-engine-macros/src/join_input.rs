@@ -2,9 +2,9 @@
 
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
+use serde_derive_internals::{Ctxt, Derive, ast};
 use syn::{
-    Attribute, DeriveInput, Fields, GenericArgument, Path, PathArguments, Result, Type,
-    parse_quote,
+    Attribute, DeriveInput, GenericArgument, Path, PathArguments, Result, Type, parse_quote,
 };
 
 struct FieldAttr {
@@ -89,18 +89,22 @@ fn unwrap_generic<'a>(ty: &'a Type, wrapper: &str) -> Option<&'a Type> {
 }
 
 pub fn expand_join_input(input: DeriveInput) -> Result<TokenStream> {
-    let syn::Data::Struct(data) = &input.data else {
+    let cx = Ctxt::new();
+    let container = ast::Container::from_ast(&cx, &input, Derive::Deserialize);
+    cx.check()?;
+    let container = container.expect("Serde reported no errors parsing the input");
+    let ast::Data::Struct(ast::Style::Struct, fields) = container.data else {
         return Err(syn::Error::new_spanned(
             &input,
             "JoinInput can only be derived for structs with named fields",
         ));
     };
-    let Fields::Named(fields) = &data.fields else {
+    if container.attrs.transparent() {
         return Err(syn::Error::new_spanned(
-            &input,
-            "JoinInput requires a struct with named fields",
+            &input.ident,
+            "a transparent input has no named JOIN slot",
         ));
-    };
+    }
 
     let engine = parse_crate_path(&input.attrs)?;
     let ident = &input.ident;
@@ -109,14 +113,30 @@ pub fn expand_join_input(input: DeriveInput) -> Result<TokenStream> {
     let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
     let slots_ident = format_ident!("__JoinSlots_{}", ident);
 
-    let mut methods = Vec::with_capacity(fields.named.len());
-    let mut specs = Vec::with_capacity(fields.named.len());
-    for field in &fields.named {
+    let mut methods = Vec::with_capacity(fields.len());
+    let mut specs = Vec::with_capacity(fields.len());
+    for serde_field in fields {
+        let field = serde_field.original;
+        if serde_field.attrs.skip_deserializing() {
+            if let Some(attr) = field.attrs.iter().find(|attr| attr.path().is_ident("join")) {
+                return Err(syn::Error::new_spanned(
+                    attr,
+                    "Serde skips this JOIN input field",
+                ));
+            }
+            continue;
+        }
+        if serde_field.attrs.flatten() {
+            return Err(syn::Error::new_spanned(
+                field,
+                "a flattened field has no single JOIN slot key",
+            ));
+        }
         let field_ident = field
             .ident
             .as_ref()
             .expect("named struct field must have an ident");
-        let field_name = field_ident.to_string();
+        let field_name = serde_field.attrs.name().deserialize_name();
         let attr = parse_join_attr(&field.attrs)?;
 
         let (item_ty, slot_ctor, merge_expr, required): (&Type, TokenStream, TokenStream, bool) =

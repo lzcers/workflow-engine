@@ -32,6 +32,7 @@ pub use erased::ErasedGraph;
 /// 节点实例、展示信息与预计算的子图作用域路径共用一条记录。
 struct GraphNode<Ctx> {
     node: Box<dyn AnyNode<Ctx>>,
+    slots: Option<Vec<SlotSpec>>,
     title: String,
     description: String,
     subgraph_id: Option<String>,
@@ -40,7 +41,7 @@ struct GraphNode<Ctx> {
 
 impl<Ctx> GraphNode<Ctx> {
     fn kind(&self) -> NodeKind {
-        if self.node.slots().is_some() {
+        if self.slots.is_some() {
             NodeKind::Join
         } else {
             NodeKind::Normal

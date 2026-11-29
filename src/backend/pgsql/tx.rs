@@ -230,7 +230,7 @@ impl<'c> BackendTx for PgTx<'_, 'c> {
                 "UPDATE tasks
                  SET status = 'failed', error = $3,
                      lease_until = NULL, updated_at = clock_timestamp()
-                 WHERE workflow_id = $1 AND task_id = ANY($2)",
+                 WHERE workflow_id = $1 AND status = 'collecting' AND task_id = ANY($2)",
             )
             .bind(workflow_id)
             .bind(&ids)
@@ -249,7 +249,7 @@ impl<'c> BackendTx for PgTx<'_, 'c> {
         sqlx::query(
             "UPDATE tasks
              SET status = 'pending', updated_at = clock_timestamp()
-             WHERE workflow_id = $1 AND task_id = ANY($2)",
+             WHERE workflow_id = $1 AND status = 'collecting' AND task_id = ANY($2)",
         )
         .bind(workflow_id)
         .bind(task_ids)

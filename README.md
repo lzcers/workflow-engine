@@ -29,11 +29,11 @@
 - `#[join(collect)] Vec<T>`：聚合必填槽（`MergeMode::Append`，`required = true`）
 - `#[join(collect, optional)] Vec<T>`：聚合可选槽（`MergeMode::Append`，`required = false`）
 
-支持通过 `#[join(crate = my_engine)]` 自定义重导出路径。
+DSL 用 Rust 字段名接线，累加输入时使用 Serde 的反序列化字段名，支持 `rename` 和 `rename_all`。派生宏跳过不参与反序列化的字段，对缺少独立槽位键的 `flatten` 字段和 `transparent` 结构体给出编译错误。可通过 `#[join(crate = my_engine)]` 自定义重导出路径。
 
 JOIN 就绪按**槽位满足度**与**作用域内上游状态**裁决：
 1. 实时失败传播：有效外部入口或本作用域（含后代）本轮存在 `failed` 上游时立即级联失败（多轮汇合自动按上一轮终态 JOIN 截断，不被历史失败毒化）；
-2. 活跃上游等待：仍有上游处于活跃态（`pending`/`collecting`/`running`）时继续等待；
+2. 活跃上游等待：有活跃上游时继续收集。若一组 `collecting` JOIN 实例形成环，且全部活跃阻塞者都在环内，这些实例以 `cyclic JOIN dependency` 失败；
 3. 槽位终态验收：所有上游终结后，全部 `required` 槽位均已收到贡献则转 `pending`，任一缺失则转 `failed`（天然支持 XOR-Merge 条件分支汇聚到必填槽 `T`、同节点混写必填与可选槽及 `on_error` 降级兜底）。
 
 ## 子图与对称箭头

@@ -531,6 +531,99 @@ async fn shared_store_uses_each_graphs_join_rules(url: &str) {
     );
 }
 
+async fn join_wait_cycles(url: &str) {
+    #[derive(Serialize, Deserialize, JoinInput)]
+    struct Input {
+        base: i32,
+        extra: Option<i32>,
+    }
+
+    let engine = Engine::new(url).await.unwrap();
+    let (results, mut events) = mpsc::unbounded_channel();
+    let release = Arc::new(Semaphore::new(0));
+    let graph = workflow! {
+        workflow_id: "join-cycles"; title: "JOIN wait cycles"; context: Context { task: None, results };
+        nodes { start => pass::<Vec<i32>>() }
+        subgraph batch {
+            nodes {
+                seed => pass::<i32>(), producer => PausedProducer(release.clone()),
+                a => JoinNode::<Input>::new(), b => JoinNode::<Input>::new()
+            }
+            edges {
+                seed -> a::base,
+                seed -> b::base when(|v| *v > 0),
+                seed -> producer when(|v| *v > 0),
+                producer -> a::extra,
+                a -> b::base when(|v| v.base < 0) |> |v| v.base,
+                a -> b::extra |> |v| v.base,
+                b -> a::extra on_error |> |e| e.input.base,
+            }
+        }
+        edges { start ->+ batch.seed }
+    }.unwrap();
+    let workflow = engine.make(graph);
+    let run = workflow.submit("start", [1, -1]).await.unwrap();
+    let blocked_scope = tokio::time::timeout(Duration::from_secs(8), async {
+        let mut producer_scope = None;
+        let mut sequential_done = false;
+        loop {
+            let (task, output) = events.recv().await.unwrap();
+            if task.name == "batch.producer" {
+                producer_scope = task.scope_id;
+            }
+            if task.name == "batch.b" {
+                assert_eq!(output, json!({"base": -1, "extra": -1}));
+                sequential_done = true;
+            }
+            if sequential_done && let Some(scope_id) = producer_scope {
+                break scope_id;
+            }
+        }
+    })
+    .await
+    .expect("the other scope must finish while the producer is still running");
+
+    // Both positive-input JOINs have their required slot and are waiting on the producer.
+    let read_joins = || async {
+        let sql = "SELECT status, error FROM tasks WHERE workflow_id=$1 AND run_id=$2
+                   AND scope_id=$3 AND name IN ('batch.a', 'batch.b') ORDER BY name";
+        match engine.database().pool() {
+            #[cfg(feature = "sqlite")]
+            workflow_engine::DatabasePool::Sqlite(pool) => {
+                sqlx::query_as::<_, (String, Option<String>)>(sql)
+                    .bind(&run.workflow_id)
+                    .bind(run.run_id)
+                    .bind(blocked_scope)
+                    .fetch_all(pool)
+                    .await
+                    .unwrap()
+            }
+            #[cfg(feature = "pg")]
+            workflow_engine::DatabasePool::Postgres(pool) => {
+                sqlx::query_as::<_, (String, Option<String>)>(sql)
+                    .bind(&run.workflow_id)
+                    .bind(run.run_id)
+                    .bind(blocked_scope)
+                    .fetch_all(pool)
+                    .await
+                    .unwrap()
+            }
+        }
+    };
+    assert_eq!(read_joins().await, vec![("collecting".into(), None); 2]);
+    release.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while events.recv().await.unwrap().0.name != "batch.producer" {}
+    })
+    .await
+    .expect("producer must settle");
+    assert_eq!(
+        read_joins().await,
+        vec![("failed".into(), Some("cyclic JOIN dependency".into())); 2]
+    );
+    workflow.shutdown().await;
+}
+
 #[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn sqlite_nested_scopes_and_entry_correlation() {
@@ -542,6 +635,7 @@ async fn sqlite_nested_scopes_and_entry_correlation() {
     waits_for_later_upstream_tasks(&url).await;
     retry_and_recovery_join(&url).await;
     shared_store_uses_each_graphs_join_rules(&url).await;
+    join_wait_cycles(&url).await;
     let _ = std::fs::remove_file(path);
 }
 
@@ -566,6 +660,7 @@ async fn postgres_nested_scopes_and_entry_correlation() {
     waits_for_later_upstream_tasks(&url).await;
     retry_and_recovery_join(&url).await;
     shared_store_uses_each_graphs_join_rules(&url).await;
+    join_wait_cycles(&url).await;
 
     let _ = sqlx::query(&format!(r#"DROP SCHEMA IF EXISTS "{schema}" CASCADE"#))
         .execute(&admin)

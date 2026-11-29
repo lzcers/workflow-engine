@@ -114,7 +114,7 @@ pub struct Task {
 }
 
 impl Task {
-    /// 创建根作用域的独立运行入口。子图入口可通过 `Graph::task` 或 `GraphDescription::task` 构造。
+    /// 创建根作用域的独立运行入口。用 [`Graph::task`](crate::Graph::task) 校验节点输入并解析子图作用域。
     pub fn new(workflow_id: impl Into<String>, name: impl Into<String>, input: Value) -> Self {
         Self {
             workflow_id: workflow_id.into(),
