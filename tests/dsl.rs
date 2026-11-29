@@ -43,10 +43,10 @@ fn arrows_route_collections_as_one_input_or_as_individual_items() {
             source ->* analysis.item,
             source ->+ analysis.item,
             source ->+ analysis.item when(|items| items.len() > 1) |>
-                |items| items.iter().rev().cloned().collect(),
-            source ->* analysis.item on_error |> |e| e.input.clone(),
+                |items| items.into_iter().rev().collect(),
+            source ->* analysis.item on_error |> |e| e.input,
             source ->+ analysis.item when_error(|e| e.error.is_retryable()) |>
-                |e| e.input.iter().rev().cloned().collect(),
+                |e| e.input.into_iter().rev().collect(),
         }
     }
     .unwrap();
@@ -176,7 +176,7 @@ fn triggers_are_discovered_and_orthogonal_to_incoming_edges() {
             z_tick -> process,
             a_payment -> process,
             // 外部触发元数据与上游入边完全正交：允许上游继续触发带 trigger 的节点。
-            process -> a_payment on_error |> |e| e.input.clone(),
+            process -> a_payment on_error |> |e| e.input,
         }
     }
     .unwrap();
@@ -212,9 +212,9 @@ fn failure_edge_dsl_syntax_and_source_order() {
             c => PassThrough,
         }
         edges {
-            a -> b |> |_: &serde_json::Value| serde_json::json!(1),
+            a -> b |> |_: serde_json::Value| serde_json::json!(1),
             b -> a on_error |> |_| serde_json::json!(2),
-            b -> c when_error(|e| e.error.is_retryable()) |> |e| e.input.clone(),
+            b -> c when_error(|e| e.error.is_retryable()) |> |e| e.input,
         }
     )
     .unwrap();
@@ -269,7 +269,7 @@ async fn infers_instance_and_context_types_and_evaluates_each_expression_once() 
             destination => destination,
         }
         edges {
-            source -> destination when(|output| *output > 0) |> |output| *output + 1,
+            source -> destination when(|output| *output > 0) |> |output| output + 1,
             destination -> source when_error(|e| e.input > 0 && e.error.is_retryable()) |>
                 |e| e.input,
         }

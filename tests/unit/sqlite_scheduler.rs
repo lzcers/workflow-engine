@@ -96,7 +96,7 @@ async fn dsl_workflow_persists_fanout_join_and_final_output() {
             total => Sum,
         }
         edges {
-            start ->* worker |> |output| vec![*output, *output + 10],
+            start ->* worker |> |output| vec![output, output + 10],
             start -> summary,
             worker -> collect::worker,
             summary -> collect::summary,
@@ -252,8 +252,8 @@ async fn nested_fanout_preserves_each_parent_and_single_input_successor() {
             c => AddOne,
         }
         edges {
-            start ->* a |> |output| vec![*output, *output + 10],
-            a ->* b |> |output| vec![*output, *output + 100],
+            start ->* a |> |output| vec![output, output + 10],
+            a ->* b |> |output| vec![output, output + 100],
             b -> c,
         }
     }
@@ -391,8 +391,8 @@ async fn scopes_isolate_shared_join_and_reports_after_out_of_order_sources() {
                     }
                     edges {
                         start -> source_a,
-                        start -> source_b |> |output| *output + 10,
-                        start -> source_c |> |output| *output + 20,
+                        start -> source_b |> |output| output + 10,
+                        start -> source_c |> |output| output + 20,
                         source_a $($arrow)+ analysis.per_item,
                         source_b $($arrow)+ analysis.per_item,
                         source_c $($arrow)+ analysis.per_item,
@@ -546,9 +546,9 @@ async fn shared_join_selects_its_external_entry_and_isolates_source_failure() {
                 }
             }
             edges {
-                start -> source_a |> move |output| if fail_source_a { -*output } else { *output },
-                start -> source_b |> |output| *output + 10,
-                start -> source_c |> |output| *output + 20,
+                start -> source_a |> move |output| if fail_source_a { -output } else { output },
+                start -> source_b |> |output| output + 10,
+                start -> source_c |> |output| output + 20,
                 source_a -> analysis.collect::summary |> |output| output[0],
                 source_a ->* analysis.worker,
                 source_b ->* analysis.worker,

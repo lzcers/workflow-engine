@@ -19,7 +19,7 @@ use super::{
 use crate::node::{EdgeSlot, JoinInput, JoinSlot, Node, NodeError, NodeKey, TypeFingerprint};
 
 type CondFn<Src> = Box<dyn Fn(&Src) -> bool + Send + Sync>;
-type TransFn<Src, Payload> = Box<dyn Fn(&Src) -> Payload + Send + Sync>;
+type TransFn<Src, Payload> = Box<dyn Fn(Src) -> Payload + Send + Sync>;
 type DecodeSuccess<Src> = fn(&Arc<str>, &Value) -> Result<Src, EdgeError>;
 type DecodeFailure<Src> = fn(&Arc<str>, &Value, &NodeError) -> Result<Src, EdgeError>;
 
@@ -218,10 +218,10 @@ impl<Src: 'static, DstIn> EdgeBuilder<Src, DstIn> {
         self
     }
 
-    /// 附加载荷转换函数，在条件命中后调用一次，并进入仅可分发的终结阶段。
+    /// 条件命中后，将源载荷按值交给转换函数，再按箭头分发结果。
     pub fn map<Payload: 'static, F>(self, transform: F) -> MappedEdgeBuilder<Src, Payload, DstIn>
     where
-        F: Fn(&Src) -> Payload + Send + Sync + 'static,
+        F: Fn(Src) -> Payload + Send + Sync + 'static,
     {
         MappedEdgeBuilder {
             meta: self.meta,
@@ -313,7 +313,7 @@ impl<Src: 'static, Payload: 'static, DstIn: Serialize + 'static>
                 {
                     return Ok(Vec::new());
                 }
-                serialize_inputs(&src, (arrow.inputs)(transform(&typed)))
+                serialize_inputs(&src, (arrow.inputs)(transform(typed)))
             }),
             EdgeSource::Failure(decode) => EdgePlanner::failure(move |input, err| {
                 let failed = decode(&src, input, err)?;
@@ -322,7 +322,7 @@ impl<Src: 'static, Payload: 'static, DstIn: Serialize + 'static>
                 {
                     return Ok(Vec::new());
                 }
-                serialize_inputs(&src, (arrow.inputs)(transform(&failed)))
+                serialize_inputs(&src, (arrow.inputs)(transform(failed)))
             }),
         };
         self.meta.finish::<DstIn>(mode, planner)
