@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use serde::{Serialize, de::DeserializeOwned};
+use serde::Serialize;
 use serde_json::Value;
 
 use super::{EdgeError, EdgeKind};
@@ -16,32 +16,35 @@ type FailurePlannerFn =
 pub(super) struct EdgePlanner(Planner);
 
 enum Planner {
-    /// 无条件且无转换：直接透传原值或解包 JSON 数组，零 serde 往返。
-    PassThrough(EdgeKind),
-    Success(SuccessPlannerFn),
-    Failure(FailurePlannerFn),
+    /// 成功边：`None` 走零 serde 透传，`Some(f)` 执行条件/转换规划。
+    Success(Option<SuccessPlannerFn>),
+    /// 失败边：`None` 直接包装 `Failed` JSON，`Some(f)` 执行条件/转换规划。
+    Failure(Option<FailurePlannerFn>),
 }
 
 impl EdgePlanner {
-    pub(super) fn pass_through(kind: EdgeKind) -> Self {
-        Self(Planner::PassThrough(kind))
+    pub(super) fn success_pass_through() -> Self {
+        Self(Planner::Success(None))
+    }
+
+    pub(super) fn failure_pass_through() -> Self {
+        Self(Planner::Failure(None))
     }
 
     pub(super) fn success(
         f: impl Fn(&Value) -> Result<Vec<Value>, EdgeError> + Send + Sync + 'static,
     ) -> Self {
-        Self(Planner::Success(Box::new(f)))
+        Self(Planner::Success(Some(Box::new(f))))
     }
 
     pub(super) fn failure(
         f: impl Fn(&Value, &NodeError) -> Result<Vec<Value>, EdgeError> + Send + Sync + 'static,
     ) -> Self {
-        Self(Planner::Failure(Box::new(f)))
+        Self(Planner::Failure(Some(Box::new(f))))
     }
 
     pub(super) fn kind(&self) -> EdgeKind {
         match &self.0 {
-            Planner::PassThrough(kind) => *kind,
             Planner::Success(_) => EdgeKind::Success,
             Planner::Failure(_) => EdgeKind::Failure,
         }
@@ -54,68 +57,55 @@ impl EdgePlanner {
         out: &Value,
     ) -> Result<Vec<Value>, EdgeError> {
         match &self.0 {
-            Planner::PassThrough(EdgeKind::Success) => {
-                pass_through_value(src, out, is_expand, EdgeKind::Success)
-            }
-            Planner::Success(f) => f(out),
-            Planner::PassThrough(EdgeKind::Failure) | Planner::Failure(_) => Ok(Vec::new()),
+            Planner::Success(None) => pass_through_value(src, out, is_expand),
+            Planner::Success(Some(f)) => f(out),
+            Planner::Failure(_) => Ok(Vec::new()),
         }
     }
 
     pub(super) fn plan_failure(
         &self,
         src: &Arc<str>,
-        is_expand: bool,
         input: &Value,
         err: &NodeError,
     ) -> Result<Vec<Value>, EdgeError> {
         match &self.0 {
-            Planner::PassThrough(EdgeKind::Failure) => {
-                pass_through_value(src, input, is_expand, EdgeKind::Failure)
-            }
-            Planner::Failure(f) => f(input, err),
-            Planner::PassThrough(EdgeKind::Success) | Planner::Success(_) => Ok(Vec::new()),
+            Planner::Failure(None) => wrap_failed_value(src, input, err).map(|v| vec![v]),
+            Planner::Failure(Some(f)) => f(input, err),
+            Planner::Success(_) => Ok(Vec::new()),
         }
     }
 }
 
-pub(super) fn deserialize_src<Src: DeserializeOwned>(
+/// 直接组装 [`super::Failed`] 对应的 JSON 对象，无需先反序列化源输入再重序列化。
+pub(super) fn wrap_failed_value(
     src: &Arc<str>,
-    value: &Value,
-    kind: EdgeKind,
-) -> Result<Src, EdgeError> {
-    Src::deserialize(value).map_err(|e| match kind {
-        EdgeKind::Success => EdgeError::BadSrcOut {
-            src: src.clone(),
-            detail: e.to_string(),
-        },
-        EdgeKind::Failure => EdgeError::BadSrcIn {
-            src: src.clone(),
-            detail: e.to_string(),
-        },
-    })
+    input: &Value,
+    err: &NodeError,
+) -> Result<Value, EdgeError> {
+    let error = serde_json::to_value(err).map_err(|e| EdgeError::BadDstIn {
+        src: src.clone(),
+        detail: e.to_string(),
+    })?;
+    Ok(serde_json::json!({
+        "input": input,
+        "error": error,
+    }))
 }
 
 pub(super) fn pass_through_value(
     src: &Arc<str>,
     value: &Value,
     is_expand: bool,
-    kind: EdgeKind,
 ) -> Result<Vec<Value>, EdgeError> {
     if !is_expand {
         return Ok(vec![value.clone()]);
     }
     match value {
         Value::Array(items) => Ok(items.clone()),
-        _ => Err(match kind {
-            EdgeKind::Success => EdgeError::BadSrcOut {
-                src: src.clone(),
-                detail: "expected JSON array for expand arrow".into(),
-            },
-            EdgeKind::Failure => EdgeError::BadSrcIn {
-                src: src.clone(),
-                detail: "expected JSON array for expand arrow".into(),
-            },
+        _ => Err(EdgeError::BadSrcOut {
+            src: src.clone(),
+            detail: "expected JSON array for expand arrow".into(),
         }),
     }
 }

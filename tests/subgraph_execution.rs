@@ -491,20 +491,16 @@ async fn shared_store_uses_each_graphs_join_rules(url: &str) {
             task: None,
             results: results.clone(),
         };
-        let graph = Graph::builder(id, id, context)
-            .node(entry, pass::<Vec<i32>>())
-            .node("joined", JoinNode::<SharedValuesJoin>::new())
-            .node("finish", pass::<SharedValuesJoin>())
+        let (builder, entry) = Graph::builder(id, id, context).node_key(entry, pass::<Vec<i32>>());
+        let (builder, joined) = builder.node_key("joined", JoinNode::<SharedValuesJoin>::new());
+        let (builder, finish) = builder.node_key("finish", pass::<SharedValuesJoin>());
+        let graph = builder
             .edge(
-                Edge::success::<Vec<i32>>(entry)
-                    .to_slot("joined", SharedValuesJoin::slots().value())
+                Edge::from(&entry)
+                    .success_to((&joined, joined.slots().value()))
                     .expand(),
             )
-            .edge(
-                Edge::success::<SharedValuesJoin>("joined")
-                    .to::<SharedValuesJoin>("finish")
-                    .direct(),
-            )
+            .edge(Edge::from(&joined).success_to(&finish).direct())
             .build()
             .unwrap();
         engine.make(graph)
@@ -620,7 +616,7 @@ async fn retry_and_recovery_join(url: &str) {
             start -> joined::base,
             start -> flaky,
             flaky -> joined::fallback_branch |> |v| format!("ok:{v}"),
-            flaky -> joined::fallback_branch on_error |> |_, err| format!("degraded:{err}"),
+            flaky -> joined::fallback_branch on_error |> |e| format!("degraded:{}", e.error),
             // Option<i32> 槽位天然可选，边上无需重复声明 optional。
             start -> maybe when(|v| *v > 0),
             maybe -> joined::optional_branch,

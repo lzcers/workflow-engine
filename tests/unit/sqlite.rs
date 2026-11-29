@@ -11,12 +11,12 @@ use crate::backend::{
 use crate::Database;
 use crate::backend::task_fixture::{TaskSeed, join_plan, plan, scoped_plan};
 use crate::error::StorageError;
-use crate::graph::{Graph, MergeMode, TaskType};
+use crate::graph::{Graph, MergeMode, NodeKind};
 use crate::task::{
     Dispatch, MAX_ATTEMPTS, Successor, TaskStore, store::FanoutSource,
 };
 use crate::{TaskRecord, TaskStatus};
-use TaskType::{Join, Normal};
+use NodeKind::{Join, Normal};
 
 impl SqliteTaskRepo {
     pub(crate) async fn list_all(
@@ -149,7 +149,7 @@ impl SqliteTaskRepo {
 
 async fn memory_repo(
     workflow_id: &str,
-    nodes: &[(&'static str, TaskType, Option<&str>)],
+    nodes: &[(&'static str, NodeKind, Option<&str>)],
     edges: &[(&'static str, &'static str)],
 ) -> (SqlitePool, SqliteTaskRepo, Arc<Graph<()>>) {
     let pool = SqlitePoolOptions::new()

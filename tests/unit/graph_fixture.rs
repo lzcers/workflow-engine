@@ -5,32 +5,44 @@ use std::{
     sync::Arc,
 };
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
-    Edge, Graph, Node, NodeError, NodeRole,
-    graph::{JoinSlot, MergeMode, SlotSpec, TaskType},
+    Edge, Graph, JoinInput, Node, NodeError,
+    graph::{JoinSlot, MergeMode, NodeKind, SlotSpec},
 };
 
-struct Pass;
-impl Node<()> for Pass {
-    type In = Value;
-    type Out = Value;
-    async fn execute(&self, _: &mut (), input: Value) -> Result<Value, NodeError> {
-        Ok(input)
+#[derive(Serialize, Deserialize)]
+#[serde(transparent)]
+struct FixtureValue(Value);
+
+impl JoinInput for FixtureValue {
+    type Slots = fn(&'static str) -> JoinSlot<Self, Self>;
+
+    fn slots() -> Self::Slots {
+        JoinSlot::append
+    }
+
+    fn slot_specs() -> Vec<SlotSpec> {
+        // Each fixture node declares its slots from the incoming edges in its graph.
+        Vec::new()
     }
 }
 
-struct FixtureJoin(Vec<SlotSpec>);
-impl Node<()> for FixtureJoin {
-    type In = Value;
-    type Out = Value;
+struct FixtureNode {
+    slots: Option<Vec<SlotSpec>>,
+}
 
-    fn role(&self) -> NodeRole {
-        NodeRole::Join(self.0.clone())
+impl Node<()> for FixtureNode {
+    type In = FixtureValue;
+    type Out = FixtureValue;
+
+    fn join_slots(&self) -> Option<Vec<SlotSpec>> {
+        self.slots.clone()
     }
 
-    async fn execute(&self, _: &mut (), input: Value) -> Result<Value, NodeError> {
+    async fn execute(&self, _: &mut (), input: FixtureValue) -> Result<FixtureValue, NodeError> {
         Ok(input)
     }
 }
@@ -41,14 +53,14 @@ pub fn slot_key(source: &'static str) -> &'static str {
 
 pub fn graph(
     workflow_id: &str,
-    nodes: &[(&'static str, TaskType, Option<&str>)],
+    nodes: &[(&'static str, NodeKind, Option<&str>)],
     edges: &[(&'static str, &'static str)],
 ) -> Arc<Graph<()>> {
     let mut builder = Graph::builder(workflow_id, workflow_id, ());
     let mut subgraphs = BTreeSet::new();
     let mut join_targets: HashMap<&'static str, Vec<&'static str>> = HashMap::new();
-    for &(name, task_type, subgraph) in nodes {
-        if task_type == TaskType::Join {
+    for &(name, kind, subgraph) in nodes {
+        if kind == NodeKind::Join {
             join_targets.insert(name, Vec::new());
         }
         let mut current = subgraph;
@@ -68,37 +80,28 @@ pub fn graph(
     for id in subgraphs {
         builder = builder.subgraph(id, id, id.rsplit_once('.').map(|(parent, _)| parent));
     }
-    for &(name, task_type, subgraph) in nodes {
-        builder = match task_type {
-            TaskType::Normal => {
-                builder
-                    .node_in_subgraph_with_key(name, Pass, name, "", subgraph)
-                    .0
-            }
-            TaskType::Join => {
-                let specs = join_targets
-                    .get(name)
-                    .into_iter()
-                    .flatten()
-                    .map(|&key| SlotSpec::new::<Value>(key, MergeMode::Append, true))
-                    .collect();
-                builder
-                    .node_in_subgraph_with_key(name, FixtureJoin(specs), name, "", subgraph)
-                    .0
-            }
-        };
+    let mut node_keys = HashMap::new();
+    for &(name, _, subgraph) in nodes {
+        let slots = join_targets.get(name).map(|keys| {
+            keys.iter()
+                .map(|&key| SlotSpec::new::<FixtureValue>(key, MergeMode::Append, true))
+                .collect()
+        });
+        let (next, key) =
+            builder.node_in_subgraph_with_key(name, FixtureNode { slots }, name, "", subgraph);
+        builder = next;
+        node_keys.insert(name, key);
     }
     for &(source, destination) in edges {
-        if join_targets.contains_key(destination) {
-            let key = slot_key(source);
-            builder = builder.edge(
-                Edge::success::<Value>(source)
-                    .to_slot(destination, JoinSlot::<Value, Value>::append(key))
-                    .direct(),
-            );
+        let from = Edge::from(&node_keys[source]);
+        let dst = &node_keys[destination];
+        let edge = if join_targets.contains_key(destination) {
+            let slot = dst.slots()(slot_key(source));
+            from.success_to((dst, slot)).direct()
         } else {
-            builder = builder.edge(Edge::success::<Value>(source).to::<Value>(destination).direct());
-        }
+            from.success_to(dst).direct()
+        };
+        builder = builder.edge(edge);
     }
     Arc::new(builder.build().unwrap())
 }

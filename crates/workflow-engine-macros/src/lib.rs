@@ -185,19 +185,19 @@ fn wire(
                         Arrow::SharedExpand => quote! { #engine::dsl::shared_expand() },
                         Arrow::IsolatedExpand => quote! { #engine::dsl::isolated_expand() },
                     };
-                    let (start, cond) = match &edge.route {
-                        Route::Success(c) => (quote! { #engine::dsl::Edge::from(&#source) }, c),
-                        Route::Failure(c) => (quote! { #engine::dsl::Edge::on_error(&#source) }, c),
+                    let (route, cond) = match &edge.route {
+                        Route::Success(c) => (quote! { success_to }, c),
+                        Route::Failure(c) => (quote! { error_to }, c),
                     };
                     let dst = match &edge.slot {
-                        Some(slot) => quote! { .to_slot(&#target, #target.slots().#slot()) },
-                        None => quote! { .to(&#target) },
+                        Some(slot) => quote! { (&#target, #target.slots().#slot()) },
+                        None => quote! { &#target },
                     };
                     let when_step = cond.as_ref().map(|c| quote! { .when(#c) });
                     let map_step = edge.transform.as_ref().map(|t| quote! { .map(#t) });
                     statements.extend(quote! {
                         let __workflow_builder = __workflow_builder.edge(
-                            #start #dst #when_step #map_step .via(#arrow)
+                            #engine::dsl::Edge::from(&#source).#route(#dst) #when_step #map_step .via(#arrow)
                         );
                     });
                 }

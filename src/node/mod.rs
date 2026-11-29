@@ -1,4 +1,4 @@
-//! 节点抽象：强类型输入/输出、角色声明、外部触发声明与上下文生命周期钩子。
+//! 节点抽象：强类型输入/输出、节点类型、外部触发声明与上下文生命周期钩子。
 //!
 //! [`Node`] 是业务节点实现的接口，`In`/`Out` 支持序列化以便落库（对应 DB `task.input`/`task.output`）。
 //! 节点**不携带名字**，节点名由 [`crate::graph::Graph`] 在注册实例时外部绑定。
@@ -26,31 +26,13 @@ pub struct Trigger {
     pub config: Value,
 }
 
-/// 节点在图中的执行角色（以单一 ADT 消除非法组合状态）。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum NodeRole {
-    /// 普通节点：任一入边到达即独立执行。
-    Normal,
-    /// JOIN 汇聚节点：按槽位收集同作用域贡献，等待上游终结且必填槽位满足后执行。
-    Join(Vec<SlotSpec>),
-}
-
-impl NodeRole {
-    pub fn task_type(&self) -> TaskType {
-        match self {
-            Self::Normal => TaskType::Normal,
-            Self::Join(_) => TaskType::Join,
-        }
-    }
-}
-
-/// 节点声明的执行任务类型，供图描述输出。
+/// 节点在图中的执行类型（与 [`crate::graph::EdgeKind`] 对称）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum TaskType {
+pub enum NodeKind {
     /// 普通节点：无需等齐前驱，fan-in 任一前驱成功即触发。
     Normal,
-    /// JOIN 汇聚门：按槽位和作用域收集来源并等待上游终结。
+    /// JOIN 汇聚节点：按槽位和作用域收集来源并等待上游终结。
     Join,
 }
 
@@ -61,9 +43,9 @@ pub trait Node<Ctx>: Send + Sync {
     /// 任务输出类型，对应 DB `task.output`。
     type Out: Serialize + DeserializeOwned + 'static;
 
-    /// 节点执行角色；默认普通节点，JOIN 节点返回 `NodeRole::Join(Self::In::slot_specs())`。
-    fn role(&self) -> NodeRole {
-        NodeRole::Normal
+    /// JOIN 节点的输入槽位规格；普通节点返回 `None`，JOIN 节点返回 `Some(Self::In::slot_specs())`。
+    fn join_slots(&self) -> Option<Vec<SlotSpec>> {
+        None
     }
 
     /// 外部触发器的静态注册声明（无副作用，与入边正交）。
@@ -158,7 +140,7 @@ impl TypeFingerprint {
 /// 擦除后的节点接口：对 `Value` 执行，隐藏具体 `In`/`Out`。
 #[async_trait]
 pub(crate) trait AnyNode<Ctx>: Send + Sync {
-    fn role(&self) -> NodeRole;
+    fn join_slots(&self) -> Option<Vec<SlotSpec>>;
     fn trigger(&self) -> Option<Trigger>;
     fn in_type(&self) -> TypeFingerprint;
     fn out_type(&self) -> TypeFingerprint;
@@ -207,8 +189,8 @@ where
     Ctx: Send,
     N: Node<Ctx> + 'static,
 {
-    fn role(&self) -> NodeRole {
-        N::role(self)
+    fn join_slots(&self) -> Option<Vec<SlotSpec>> {
+        N::join_slots(self)
     }
 
     fn trigger(&self) -> Option<Trigger> {
@@ -240,7 +222,8 @@ where
 }
 
 /// 图节点统一的错误类型：区分「可重试」与「永久失败」。
-#[derive(Debug, Clone, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[serde(tag = "kind", content = "message", rename_all = "snake_case")]
 pub enum NodeError {
     /// 可重试的瞬时错误。
     #[error("{0}")]

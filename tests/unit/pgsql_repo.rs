@@ -11,7 +11,7 @@ use crate::backend::{
 use crate::error::StorageError;
 use crate::graph::{
     Graph, MergeMode,
-    TaskType::{Join, Normal},
+    NodeKind::{Join, Normal},
 };
 use crate::task::{
     Dispatch, MAX_ATTEMPTS, SettlementRules, Successor, TaskStore, store::FanoutSource,

@@ -17,13 +17,13 @@ use crate::{
 };
 
 pub use crate::edge::{
-    Arrow, Edge, EdgeError, EdgeKind, EdgeMode, direct, isolated_direct, isolated_expand,
+    Arrow, Edge, EdgeError, EdgeKind, EdgeMode, Failed, direct, isolated_direct, isolated_expand,
     shared_expand,
 };
 pub use crate::error::GraphError;
 pub use crate::node::{
-    JoinInput, JoinNode, JoinSlot, MergeMode, Node, NodeContext, NodeError, NodeKey, NodeRole,
-    SlotSpec, TaskType, Trigger,
+    JoinInput, JoinNode, JoinSlot, MergeMode, Node, NodeContext, NodeError, NodeKey, NodeKind,
+    SlotSpec, Trigger,
 };
 pub use builder::GraphBuilder;
 pub use description::{EdgeDescription, GraphDescription, NodeDescription, SubgraphDescription};
@@ -36,6 +36,16 @@ struct GraphNode<Ctx> {
     description: String,
     subgraph_id: Option<String>,
     scope_path: Arc<[Arc<str>]>,
+}
+
+impl<Ctx> GraphNode<Ctx> {
+    fn kind(&self) -> NodeKind {
+        if self.node.join_slots().is_some() {
+            NodeKind::Join
+        } else {
+            NodeKind::Normal
+        }
+    }
 }
 
 /// 图引擎：节点注册表 + 按源节点索引的成功/失败边集合。
@@ -89,10 +99,8 @@ impl<Ctx> Graph<Ctx> {
         &self.context
     }
 
-    pub fn task_type_of(&self, name: &str) -> Option<TaskType> {
-        self.nodes
-            .get(name)
-            .map(|entry| entry.node.role().task_type())
+    pub fn node_kind(&self, name: &str) -> Option<NodeKind> {
+        self.nodes.get(name).map(GraphNode::kind)
     }
 
     /// 入口提交前的强类型输入预校验（直接借用 `&Value`，零额外克隆）。

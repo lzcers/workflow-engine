@@ -130,29 +130,30 @@ async fn set_deadline(
 async fn lost_full_slot_recovers_through_failure_edge_without_executing_again() {
     let pool = memory_pool().await;
     let (events, mut receiver) = mpsc::unbounded_channel();
+    let builder = Graph::builder(
+        "timeout",
+        "Timeout recovery",
+        Context {
+            task: None,
+            events,
+            pool: pool.clone(),
+        },
+    );
+    let (builder, pending) = builder.node_key("pending", PendingNode);
+    let (builder, recovery) = builder.node_key("recovery", SuccessNode);
     let graph = Arc::new(
-        Graph::builder(
-            "timeout",
-            "Timeout recovery",
-            Context {
-                task: None,
-                events,
-                pool: pool.clone(),
-            },
-        )
-        .node("pending", PendingNode)
-        .node("recovery", SuccessNode)
-        .edge(
-            Edge::failure::<i32>("pending")
-                .to::<i32>("recovery")
-                .map(|input: &i32, error| {
-                    assert!(error.to_string().contains("lease expired"));
-                    *input
-                })
-                .direct(),
-        )
-        .build()
-        .unwrap(),
+        builder
+            .edge(
+                Edge::from(&pending)
+                    .error_to(&recovery)
+                    .map(|e| {
+                        assert!(e.error.to_string().contains("lease expired"));
+                        e.input
+                    })
+                    .direct(),
+            )
+            .build()
+            .unwrap(),
     );
     let repo = SqliteTaskRepo::new(pool.clone());
     let input = TaskSeed::new("timeout", "pending", json!(41));

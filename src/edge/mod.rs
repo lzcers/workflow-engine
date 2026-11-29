@@ -1,8 +1,9 @@
 //! 统一的边模型：成功边与失败边共享完全对称的流式构造、路由模式与零拷贝热路径。
 //!
 //! 四个正交维度：
-//! 1. 触发维度：[`Edge::from`] / [`Edge::success`]（成功边）与 [`Edge::on_error`] / [`Edge::failure`]（失败边）
-//! 2. 目标维度：普通节点 `.to(...)` 与 JOIN 强类型槽位 `.to_slot(..., slot)`
+//! 1. 源起点：[`Edge::from`] 接收注册节点返回的 `&NodeKey`，可复用构造多条边
+//! 2. 触发与目标：`.success_to(dst)` 传递 `Src::Out`，`.error_to(dst)` 传递 [`Failed<Src::In>`]。
+//!    普通目标传节点，JOIN 目标传 `(节点, 槽位)`。
 //! 3. 过滤与转换：可选 `.when(pred)` 与 `.map(transform)`
 //! 4. 分发箭头（`1|N × Shared|Isolated` 完整 2×2 对称矩阵）：
 //!    - `->`（[`direct`] / `.direct()`）：单值，共享作用域
@@ -11,22 +12,26 @@
 //!    - `->+`（[`isolated_expand`] / `.expand_isolated()`）：展开 `Vec<T>`，每项建立独立子图作用域
 
 mod arrow;
-mod failure;
+mod builder;
 mod planner;
-mod success;
 
 use std::sync::Arc;
 
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub use arrow::{Arrow, EdgeMode, direct, isolated_direct, isolated_expand, shared_expand};
 
-use failure::{CheckedFailureFrom, FailureFrom};
 use planner::EdgePlanner;
-use success::{CheckedSuccessFrom, SuccessFrom};
 
-use crate::node::{EdgeSlot, Node, NodeError, NodeKey, TypeFingerprint};
+use crate::node::{EdgeSlot, NodeError, TypeFingerprint};
+
+/// 失败边的统一源载荷：与成功边的 `Src::Out` 对称，同时携带失败节点的原始输入与错误详情。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Failed<In> {
+    pub input: In,
+    pub error: NodeError,
+}
 
 /// 边的触发类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,56 +66,25 @@ pub struct Edge {
     planner: EdgePlanner,
 }
 
-/// 边端点元数据，由 [`success`] 与 [`failure`] 构造子模块共享，终结时组装为 [`Edge`]。
-struct EdgeMeta {
-    src: Arc<str>,
-    dst: Arc<str>,
-    slot: Option<EdgeSlot>,
-}
-
-impl EdgeMeta {
-    fn new(src: Arc<str>, dst: Arc<str>, slot: Option<EdgeSlot>) -> Self {
-        Self { src, dst, slot }
-    }
-
-    fn finish<Src: 'static, DstIn: 'static>(self, mode: EdgeMode, planner: EdgePlanner) -> Edge {
-        Edge {
-            src: self.src,
-            dst: self.dst,
-            slot: self.slot,
+impl Edge {
+    fn new(
+        src: Arc<str>,
+        dst: Arc<str>,
+        slot: Option<EdgeSlot>,
+        mode: EdgeMode,
+        src_type: TypeFingerprint,
+        dst_type: TypeFingerprint,
+        planner: EdgePlanner,
+    ) -> Self {
+        Self {
+            src,
+            dst,
+            slot,
             mode,
-            src_type: TypeFingerprint::of::<Src>(),
-            dst_type: TypeFingerprint::of::<DstIn>(),
+            src_type,
+            dst_type,
             planner,
         }
-    }
-}
-
-impl Edge {
-    /// 从类型化 `NodeKey` 出发构造成功边（编译期检查类型接线）。
-    pub fn from<Ctx, Src: Node<Ctx>>(src: &NodeKey<Ctx, Src>) -> CheckedSuccessFrom<Ctx, Src> {
-        CheckedSuccessFrom::new(src.arc_name())
-    }
-
-    /// 从类型化 `NodeKey` 出发构造失败边（编译期检查类型接线）。
-    pub fn on_error<Ctx, Src: Node<Ctx>>(src: &NodeKey<Ctx, Src>) -> CheckedFailureFrom<Ctx, Src> {
-        CheckedFailureFrom::new(src.arc_name())
-    }
-
-    /// 从动态/静态节点名出发构造成功边（建图期检查类型指纹）。
-    pub fn success<SrcOut>(src: impl Into<Arc<str>>) -> SuccessFrom<SrcOut>
-    where
-        SrcOut: DeserializeOwned + 'static,
-    {
-        SuccessFrom::new(src.into())
-    }
-
-    /// 从动态/静态节点名出发构造失败边（建图期检查类型指纹）。
-    pub fn failure<SrcIn>(src: impl Into<Arc<str>>) -> FailureFrom<SrcIn>
-    where
-        SrcIn: DeserializeOwned + 'static,
-    {
-        FailureFrom::new(src.into())
     }
 
     pub fn kind(&self) -> EdgeKind {
@@ -159,7 +133,6 @@ impl Edge {
     }
 
     pub fn plan_failure(&self, input: &Value, err: &NodeError) -> Result<Vec<Value>, EdgeError> {
-        self.planner
-            .plan_failure(&self.src, self.mode.is_expand(), input, err)
+        self.planner.plan_failure(&self.src, input, err)
     }
 }

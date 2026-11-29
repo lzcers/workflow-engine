@@ -18,7 +18,7 @@ use std::marker::PhantomData;
 
 use serde::{Serialize, de::DeserializeOwned};
 
-use super::{Node, NodeError, NodeRole, TypeFingerprint};
+use super::{Node, NodeError, TypeFingerprint};
 pub use crate::task::MergeMode;
 
 /// 单个 JOIN 输入字段的静态规格，由 `#[derive(JoinInput)]` 自动生成。
@@ -128,8 +128,8 @@ impl<Ctx: Send, T: JoinInput + Send> Node<Ctx> for JoinNode<T> {
     type In = T;
     type Out = T;
 
-    fn role(&self) -> NodeRole {
-        NodeRole::Join(T::slot_specs())
+    fn join_slots(&self) -> Option<Vec<SlotSpec>> {
+        Some(T::slot_specs())
     }
 
     async fn execute(&self, _ctx: &mut Ctx, input: Self::In) -> Result<Self::Out, NodeError> {

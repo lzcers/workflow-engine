@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::{
-    Edge, EdgeKind, EdgeMode, Graph, TaskType, Trigger, subgraph_path,
+    Edge, EdgeKind, EdgeMode, Graph, NodeKind, Trigger, subgraph_path,
     validate::{validate_node_owner, validate_subgraph_desc, validate_subgraphs},
 };
 use crate::{
@@ -28,7 +28,7 @@ pub struct NodeDescription {
     pub id: String,
     pub title: String,
     pub description: String,
-    pub task_type: TaskType,
+    pub kind: NodeKind,
     pub subgraph_id: Option<String>,
     /// 外部触发声明（与入边正交）；无触发器时为 None。
     pub trigger: Option<Trigger>,
@@ -71,7 +71,7 @@ impl<Ctx> Graph<Ctx> {
                 id: id.to_string(),
                 title: entry.title.clone(),
                 description: entry.description.clone(),
-                task_type: entry.node.role().task_type(),
+                kind: entry.kind(),
                 trigger: entry.node.trigger(),
                 subgraph_id: entry.subgraph_id.clone(),
                 input_type: entry.node.in_type().name().to_owned(),
@@ -162,7 +162,7 @@ impl GraphDescription {
             (
                 node.id.as_str(),
                 node.subgraph_id.as_deref(),
-                node.task_type == TaskType::Join,
+                node.kind == NodeKind::Join,
             )
         });
         let edges = self

@@ -5,13 +5,10 @@ use std::collections::{HashMap, HashSet};
 use serde_json::Value;
 
 use super::{
-    EdgeKind, EdgeMode, Graph, MergeMode, SlotSpec, SubgraphDescription, TaskType,
+    EdgeKind, EdgeMode, Graph, MergeMode, NodeKind, SlotSpec, SubgraphDescription,
     qualified_parent, subgraph_path,
 };
-use crate::{
-    error::GraphError,
-    node::{NodeRole, TypeFingerprint},
-};
+use crate::{error::GraphError, node::TypeFingerprint};
 
 impl<Ctx> Graph<Ctx> {
     /// 静态校验：元数据非空、子图归属与隔离边界合法、JOIN 槽位完整且类型匹配、
@@ -27,7 +24,7 @@ impl<Ctx> Graph<Ctx> {
 
         let mut join_specs: HashMap<&str, Vec<SlotSpec>> = HashMap::new();
         for (name, entry) in &self.nodes {
-            if let NodeRole::Join(specs) = entry.node.role() {
+            if let Some(specs) = entry.node.join_slots() {
                 let mut keys = HashSet::new();
                 for spec in &specs {
                     if !keys.insert(spec.key) {
@@ -64,8 +61,8 @@ impl<Ctx> Graph<Ctx> {
                 });
             }
 
-            match (dst_node.node.role().task_type(), edge.slot()) {
-                (TaskType::Join, None) => {
+            match (join_specs.get(dst), edge.slot()) {
+                (Some(_), None) => {
                     return Err(GraphError::InvalidEdge {
                         src: src.to_owned(),
                         dst: dst.to_owned(),
@@ -74,8 +71,7 @@ impl<Ctx> Graph<Ctx> {
                         ),
                     });
                 }
-                (TaskType::Join, Some(edge_slot)) => {
-                    let specs = &join_specs[dst];
+                (Some(specs), Some(edge_slot)) => {
                     let Some(spec) = specs.iter().find(|s| s.key == edge_slot.key) else {
                         return Err(GraphError::InvalidEdge {
                             src: src.to_owned(),
@@ -114,7 +110,7 @@ impl<Ctx> Graph<Ctx> {
                     }
                     *covered_slots.entry((dst, spec.key)).or_insert(0) += 1;
                 }
-                (TaskType::Normal, Some(edge_slot)) => {
+                (None, Some(edge_slot)) => {
                     return Err(GraphError::InvalidEdge {
                         src: src.to_owned(),
                         dst: dst.to_owned(),
@@ -124,7 +120,7 @@ impl<Ctx> Graph<Ctx> {
                         ),
                     });
                 }
-                (TaskType::Normal, None) => {
+                (None, None) => {
                     if !writable(edge.dst_type(), dst_node.node.in_type()) {
                         return Err(GraphError::InvalidEdge {
                             src: src.to_owned(),
@@ -203,7 +199,7 @@ impl<Ctx> Graph<Ctx> {
                 (
                     id.as_ref(),
                     entry.subgraph_id.as_deref(),
-                    entry.node.role().task_type() == TaskType::Join,
+                    entry.kind() == NodeKind::Join,
                 )
             })
             .collect();

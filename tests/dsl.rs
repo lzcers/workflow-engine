@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use workflow_engine::{
     Edge, Graph, GraphError, JoinInput, JoinNode, Node, NodeError, Trigger,
-    graph::{EdgeMode, MergeMode, TaskType},
+    graph::{EdgeMode, MergeMode, NodeKind},
     task::Dispatch,
     workflow,
 };
@@ -44,9 +44,9 @@ fn arrows_route_collections_as_one_input_or_as_individual_items() {
             source ->+ analysis.item,
             source ->+ analysis.item when(|items| items.len() > 1) |>
                 |items| items.iter().rev().cloned().collect(),
-            source ->* analysis.item on_error,
-            source ->+ analysis.item when_error(|_, err| err.is_retryable()) |>
-                |items, _| items.iter().rev().cloned().collect(),
+            source ->* analysis.item on_error |> |e| e.input.clone(),
+            source ->+ analysis.item when_error(|e| e.error.is_retryable()) |>
+                |e| e.input.iter().rev().cloned().collect(),
         }
     }
     .unwrap();
@@ -176,7 +176,7 @@ fn triggers_are_discovered_and_orthogonal_to_incoming_edges() {
             z_tick -> process,
             a_payment -> process,
             // 外部触发元数据与上游入边完全正交：允许上游继续触发带 trigger 的节点。
-            process -> a_payment on_error,
+            process -> a_payment on_error |> |e| e.input.clone(),
         }
     }
     .unwrap();
@@ -192,7 +192,7 @@ fn triggers_are_discovered_and_orthogonal_to_incoming_edges() {
     let description = graph.describe();
     assert_eq!(description.nodes[0].id, "a_payment");
     assert_eq!(description.nodes[0].title, "支付回调");
-    assert_eq!(description.nodes[0].task_type, TaskType::Normal);
+    assert_eq!(description.nodes[0].kind, NodeKind::Normal);
     assert_eq!(description.nodes[0].trigger.as_ref(), Some(&triggers[0].1));
     assert_eq!(description.nodes[1].id, "process");
     assert!(description.nodes[1].trigger.is_none());
@@ -213,9 +213,8 @@ fn failure_edge_dsl_syntax_and_source_order() {
         }
         edges {
             a -> b |> |_: &serde_json::Value| serde_json::json!(1),
-            b -> a on_error |> |_: &serde_json::Value, _: &NodeError| serde_json::json!(2),
-            b -> c when_error(|_: &serde_json::Value, err: &NodeError| err.is_retryable()) |>
-                |input: &serde_json::Value, _: &NodeError| input.clone(),
+            b -> a on_error |> |_| serde_json::json!(2),
+            b -> c when_error(|e| e.error.is_retryable()) |> |e| e.input.clone(),
         }
     )
     .unwrap();
@@ -271,7 +270,8 @@ async fn infers_instance_and_context_types_and_evaluates_each_expression_once() 
         }
         edges {
             source -> destination when(|output| *output > 0) |> |output| *output + 1,
-            destination -> source when_error(|input, error| *input > 0 && error.is_retryable()),
+            destination -> source when_error(|e| e.input > 0 && e.error.is_retryable()) |>
+                |e| e.input,
         }
     )
     .unwrap();
@@ -367,31 +367,32 @@ fn nested_subgraphs_and_dynamic_conditional_join() {
     assert!(graph.subgraph_path("missing").is_none());
 
     // 命令式子图与条件边对称校验（多条命令式 when 边可共写同一必填 Set 槽位）
-    let dynamic = Graph::builder("dynamic", "Dynamic", Ctx)
+    let builder = Graph::builder("dynamic", "Dynamic", Ctx)
         .subgraph("s1", "Stage 1", None)
-        .subgraph("s2", "Stage 2", None)
-        .node_in_subgraph_with_key("s1.a", PassThrough, "a", "", Some("s1"))
-        .0
-        .node_in_subgraph_with_key("s1.b", PassThrough, "b", "", Some("s1"))
-        .0
-        .node_in_subgraph_with_key("s2.b", PassThrough, "b", "", Some("s2"))
-        .0
-        .node("j", JoinNode::<NestedJoin>::new())
+        .subgraph("s2", "Stage 2", None);
+    let (builder, s1_a) =
+        builder.node_in_subgraph_with_key("s1.a", PassThrough, "a", "", Some("s1"));
+    let (builder, s1_b) =
+        builder.node_in_subgraph_with_key("s1.b", PassThrough, "b", "", Some("s1"));
+    let (builder, s2_b) =
+        builder.node_in_subgraph_with_key("s2.b", PassThrough, "b", "", Some("s2"));
+    let (builder, join) = builder.node_key("j", JoinNode::<NestedJoin>::new());
+    let dynamic = builder
         .edge(
-            Edge::success::<serde_json::Value>("s1.b")
-                .to_slot("j", NestedJoin::slots().signal())
+            Edge::from(&s1_b)
+                .success_to((&join, join.slots().signal()))
                 .when(|v| v.is_number())
                 .direct(),
         )
         .edge(
-            Edge::success::<serde_json::Value>("s2.b")
-                .to_slot("j", NestedJoin::slots().signal())
+            Edge::from(&s2_b)
+                .success_to((&join, join.slots().signal()))
                 .when(|v| v.is_string())
                 .direct(),
         )
         .edge(
-            Edge::success::<serde_json::Value>("s1.a")
-                .to_slot("j", NestedJoin::slots().fetch())
+            Edge::from(&s1_a)
+                .success_to((&join, join.slots().fetch()))
                 .direct(),
         )
         .build()

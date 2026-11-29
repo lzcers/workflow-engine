@@ -29,7 +29,7 @@ pub use database::{Database, DatabasePool};
 pub use engine::Engine;
 pub use error::{EngineError, GraphError, StorageError};
 pub use graph::{
-    Edge, Graph, JoinInput, JoinNode, Node, NodeContext, NodeError, NodeRole, Trigger,
+    Edge, Failed, Graph, JoinInput, JoinNode, Node, NodeContext, NodeError, NodeKind, Trigger,
 };
 pub use task::{RunHandle, Task, TaskRecord, TaskStatus};
 pub use workflow::{WorkerOptions, Workflow};

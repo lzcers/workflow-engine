@@ -6,10 +6,7 @@ use std::{
 };
 
 use super::{Graph, MergeMode, SlotSpec, subgraph_path};
-use crate::{
-    node::NodeRole,
-    task::{JoinExternalEntry, JoinRule, SettlementRules},
-};
+use crate::task::{JoinExternalEntry, JoinRule, SettlementRules};
 
 impl<Ctx> Graph<Ctx> {
     /// 校验通过后预计算作用域路径、邻接索引与静态结算规则。
@@ -53,7 +50,7 @@ impl<Ctx> Graph<Ctx> {
         let mut affected_joins: HashMap<Arc<str>, Vec<Arc<str>>> = HashMap::new();
 
         for (name, entry) in &self.nodes {
-            let NodeRole::Join(specs) = entry.node.role() else {
+            let Some(specs) = entry.node.join_slots() else {
                 continue;
             };
             let rule = self.build_join_rule(name, &entry.scope_path, &specs, &incoming_all);
