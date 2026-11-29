@@ -96,8 +96,9 @@ fn register(
         match item {
             RegionItem::Node(node) => {
                 let name = qualify(parent, &node.name.to_string());
-                let key =
-                    format_ident!("__workflow_node_{}", keys.len(), span = Span::mixed_site());
+                // 保留内部变量的宏卫生，同时让 IDE 能定位 DSL 中的节点声明。
+                let span = Span::mixed_site().located_at(node.name.span());
+                let key = format_ident!("__workflow_node_{}", keys.len(), span = span);
                 if keys.insert(name.clone(), key.clone()).is_some() {
                     return Err(syn::Error::new_spanned(&node.name, "duplicate node name"));
                 }
@@ -142,7 +143,10 @@ fn resolve(path: &NodePath, parent: &str, keys: &HashMap<String, Ident>) -> Resu
     let mut ancestor = parent;
     loop {
         if let Some(key) = keys.get(&qualify(ancestor, &suffix)) {
-            return Ok(key.clone());
+            let node = path.segments.last().expect("node paths are nonempty");
+            let mut reference = key.clone();
+            reference.set_span(key.span().located_at(node.span()));
+            return Ok(reference);
         }
         if ancestor.is_empty() {
             break;
