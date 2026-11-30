@@ -49,7 +49,8 @@ pub(crate) struct JoinRule {
     pub required_slots: Vec<String>,
     /// 未收到贡献时需预置为空数组 `[]` 的可选聚合槽位（`#[join(collect, optional)]`）。
     pub optional_append_slots: Vec<String>,
-    pub local_upstreams: Vec<String>,
+    /// 本作用域内可能贡献的上游。值为 true 表示存在一条可将其失败传至此 JOIN 的路径。
+    pub local_upstreams: HashMap<String, bool>,
 }
 
 /// 图构建时预计算的静态结算规则，由存储层在结算事务内消费。

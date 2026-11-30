@@ -10,19 +10,31 @@
 //! - `#[join(collect, optional)] Vec<T>`：聚合可选槽（`MergeMode::Append`，`required = false`，允许 `->*`）
 //!
 //! JOIN 就绪完全以**槽位满足度**与**作用域内上游状态**裁决：
-//! 1. 本作用域（含后代）内，本轮可向当前 JOIN 贡献的上游一旦失败，JOIN 随即失败。
+//! 1. `Strict` 在未处理的上游最终失败时立即失败；`Settled` 接受上游失败并等待其余上游终结。
 //! 2. 活跃上游等待：继续收集直到活跃上游终结。只等待彼此的封闭 JOIN 环以 `cyclic JOIN dependency` 失败；
 //! 3. 槽位验收：所有上游终结后，检查全部必填槽位（`required == true`）是否已收到有效贡献 → 任一缺失则排队处理失败路由，全部满足则物化 `Append` 槽位并转 `pending`。
 //!
 //! 槽位语义天然支持条件分支 XOR-Merge（多条 `when(...)` 边汇聚到同一必填槽 `T`）、
 //! 同节点混合写入必填与可选槽，以及 `on_error` 降级边兜底必填槽。
+//! `Settled` 不放宽必填约束，也不生成业务降级值；允许缺失的字段仍须声明为可选。
 
 use std::marker::PhantomData;
 
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use super::{Node, NodeError, TypeFingerprint};
 pub use crate::task::MergeMode;
+
+/// JOIN 对上游最终失败的处理方式；两种策略均保留必填槽位约束。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JoinPolicy {
+    /// 未处理的上游最终失败立即使 JOIN 失败。
+    #[default]
+    Strict,
+    /// 等待全部上游终结，再以成功贡献验收必填槽位。
+    Settled,
+}
 
 /// 单个 JOIN 输入字段的静态规格，由 `#[derive(JoinInput)]` 自动生成。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,12 +137,29 @@ pub trait JoinInput: Serialize + DeserializeOwned + 'static {
     fn slot_specs() -> Vec<SlotSpec>;
 }
 
-/// 通用强类型 JOIN 汇聚透传节点：收齐 `T` 的各个字段槽位后原样向下游输出 `T`。
-pub struct JoinNode<T>(PhantomData<fn() -> T>);
+/// 通用强类型 JOIN 汇聚透传节点：验收 `T` 的字段槽位后原样向下游输出 `T`。
+///
+/// [`Self::new`] 使用 Strict 策略，[`Self::settled`] 等待上游终结后使用成功贡献。
+pub struct JoinNode<T> {
+    policy: JoinPolicy,
+    marker: PhantomData<fn() -> T>,
+}
 
 impl<T> JoinNode<T> {
+    /// 使用 Strict 策略，上游未处理的最终失败使 JOIN 失败。
     pub const fn new() -> Self {
-        Self(PhantomData)
+        Self {
+            policy: JoinPolicy::Strict,
+            marker: PhantomData,
+        }
+    }
+
+    /// 使用 Settled 策略；缺失的必填槽位仍会使 JOIN 失败。
+    pub const fn settled() -> Self {
+        Self {
+            policy: JoinPolicy::Settled,
+            marker: PhantomData,
+        }
     }
 }
 
@@ -146,6 +175,10 @@ impl<Ctx: Send, T: JoinInput + Send> Node<Ctx> for JoinNode<T> {
 
     fn slots(&self) -> Option<Vec<SlotSpec>> {
         Some(T::slot_specs())
+    }
+
+    fn join_policy(&self) -> JoinPolicy {
+        self.policy
     }
 
     async fn execute(&self, _ctx: &mut Ctx, input: Self::In) -> Result<Self::Out, NodeError> {

@@ -15,7 +15,7 @@ use super::task::TaskRecord;
 mod join;
 
 pub(crate) use join::EdgeSlot;
-pub use join::{JoinInput, JoinNode, JoinSlot, MergeMode, SlotSpec};
+pub use join::{JoinInput, JoinNode, JoinPolicy, JoinSlot, MergeMode, SlotSpec};
 
 /// 外部触发器的注册声明。种类与配置由宿主解释，引擎只负责描述和提交后的任务执行。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,6 +36,12 @@ pub trait Node<Ctx>: Send + Sync {
     /// 注册时读取一次的输入槽位规格。`None` 表示接收完整输入，`Some(specs)` 表示按槽位汇合后执行。
     fn slots(&self) -> Option<Vec<SlotSpec>> {
         None
+    }
+
+    /// 注册时读取的 JOIN 失败策略，仅对声明了输入槽位的节点生效。
+    /// 业务 JOIN 可覆写为 [`JoinPolicy::Settled`]，在上游最终失败后继续验收成功贡献。
+    fn join_policy(&self) -> JoinPolicy {
+        JoinPolicy::Strict
     }
 
     /// 外部触发器的静态注册声明（无副作用，与入边正交）。

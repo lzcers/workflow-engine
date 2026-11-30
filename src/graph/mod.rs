@@ -19,8 +19,8 @@ use crate::{
 pub use crate::edge::{Edge, EdgeError, EdgeKind, EdgeMode, Failed};
 pub use crate::error::GraphError;
 pub use crate::node::{
-    JoinInput, JoinNode, JoinSlot, MergeMode, Node, NodeContext, NodeError, NodeKey, SlotSpec,
-    Trigger,
+    JoinInput, JoinNode, JoinPolicy, JoinSlot, MergeMode, Node, NodeContext, NodeError, NodeKey,
+    SlotSpec, Trigger,
 };
 pub use builder::GraphBuilder;
 pub use description::{EdgeDescription, GraphDescription, NodeDescription, SubgraphDescription};
@@ -30,6 +30,7 @@ pub use erased::ErasedGraph;
 struct GraphNode<Ctx> {
     node: Box<dyn AnyNode<Ctx>>,
     slots: Option<Vec<SlotSpec>>,
+    join_policy: JoinPolicy,
     title: String,
     description: String,
     scope_path: Arc<[Arc<str>]>,

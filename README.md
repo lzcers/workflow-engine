@@ -32,8 +32,11 @@
 
 DSL 用 Rust 字段名接线，累加输入时使用 Serde 的反序列化字段名，支持 `rename` 和 `rename_all`。派生宏跳过不参与反序列化的字段，对缺少独立槽位键的 `flatten` 字段和 `transparent` 结构体给出编译错误。可通过 `#[join(crate = my_engine)]` 自定义重导出路径。
 
-JOIN 就绪按**槽位满足度**与**作用域内上游状态**裁决：
-1. 本作用域（含后代）内，本轮可向当前 JOIN 贡献的上游一旦失败，JOIN 随即失败。同一作用域内，回边从上一轮 JOIN 实际派生的任务开启下一轮；前一轮分支的迟到贡献不会重开 JOIN。
+通用节点 `JoinNode::<T>::new()` 默认采用 `JoinPolicy::Strict`。用 `JoinNode::<T>::settled()` 或在业务节点上覆写 `Node::join_policy()` 可选择 `JoinPolicy::Settled`。
+
+JOIN 在首次收到槽位贡献时开始收集。同一作用域内，回边从上一轮 JOIN 实际派生的任务开启下一轮。
+
+1. `Strict` 遇到本轮匹配的上游最终失败即进入失败处理。`Settled` 等待其余上游终结，再验收已收到的槽位。下游只沿未经过 `Settled` 的路径继承原始失败；如果 `Settled` 节点自身失败，其失败仍可继续传播。
 2. 活跃上游等待：有活跃上游时继续收集。若一组 `collecting` JOIN 实例形成环，且全部活跃阻塞者都在环内，这些实例以 `cyclic JOIN dependency` 失败；
 3. 槽位终态验收：所有上游终结后，全部 `required` 槽位均已收到贡献则转 `pending`，任一缺失则排队处理收集失败（天然支持 XOR-Merge 条件分支汇聚到必填槽 `T`、同节点混写必填与可选槽及 `on_error` 降级兜底）。
 

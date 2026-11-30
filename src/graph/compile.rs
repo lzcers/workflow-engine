@@ -1,11 +1,8 @@
 //! 图编译期预计算：出边邻接索引与静态 JOIN 结算规则。
 
-use std::{
-    collections::{HashMap, HashSet},
-    sync::Arc,
-};
+use std::{collections::HashMap, sync::Arc};
 
-use super::{Graph, MergeMode, SlotSpec};
+use super::{Graph, JoinPolicy, MergeMode, SlotSpec};
 use crate::task::{JoinRule, SettlementRules};
 
 impl<Ctx> Graph<Ctx> {
@@ -44,7 +41,7 @@ impl<Ctx> Graph<Ctx> {
                 continue;
             };
             let rule = self.build_join_rule(name, &entry.scope_path, specs, &incoming_all);
-            for upstream in &rule.local_upstreams {
+            for upstream in rule.local_upstreams.keys() {
                 affected_scope_depths
                     .entry(Arc::from(upstream.as_str()))
                     .or_default()
@@ -81,21 +78,32 @@ impl<Ctx> Graph<Ctx> {
             .collect();
 
         // 离开目标子图后再进入会创建新实例；沿这样的路径无法向当前 JOIN 贡献。
-        let mut stack = incoming_all.get(dst).cloned().unwrap_or_default();
-        let mut seen: HashSet<&str> = HashSet::new();
-        while let Some(node) = stack.pop() {
+        let strict = self.nodes[dst].join_policy == JoinPolicy::Strict;
+        let mut stack: Vec<_> = incoming_all
+            .get(dst)
+            .into_iter()
+            .flatten()
+            .map(|&node| (node, strict))
+            .collect();
+        let mut local_upstreams = HashMap::new();
+        while let Some((node, propagate_failure)) = stack.pop() {
+            let entry = &self.nodes[node];
             if node == dst
-                || !self.nodes[node].scope_path.starts_with(target_scope)
-                || !seen.insert(node)
+                || !entry.scope_path.starts_with(target_scope)
+                || local_upstreams
+                    .get(node)
+                    .is_some_and(|&seen| seen || !propagate_failure)
             {
                 continue;
             }
+            local_upstreams.insert(node.to_owned(), propagate_failure);
             if let Some(preds) = incoming_all.get(node) {
-                stack.extend(preds.iter().copied());
+                // 等待关系贯穿 Settled；失败只在绕过它的路径上继续传播。
+                let propagate = propagate_failure
+                    && !(entry.slots.is_some() && entry.join_policy == JoinPolicy::Settled);
+                stack.extend(preds.iter().map(|&pred| (pred, propagate)));
             }
         }
-        let mut local_upstreams: Vec<String> = seen.into_iter().map(str::to_owned).collect();
-        local_upstreams.sort();
 
         JoinRule {
             required_slots,

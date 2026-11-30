@@ -1,7 +1,7 @@
 //! 纯 Rust 的槽位驱动 JOIN 状态推进：按作用域和任务依赖裁决就绪及收集失败。
 //!
 //! 裁决规则：
-//! 1. 本轮作用域或其后代的上游任务已经失败时，由 worker 结算 JOIN 的收集失败。
+//! 1. Strict 遇到沿当前路径传播的上游失败时进入收集失败；Settled 等待上游终结。
 //! 2. **活跃上游等待**：等待实际匹配的活跃任务。只互相等待、没有其它阻塞者的一组 collecting JOIN 以循环等待失败；
 //! 3. **槽位终态验收**：所有上游终结后，逐个检查 `rule.required_slots` 是否均已收到贡献（存在于 `contributed_slots`）→
 //!    必填槽缺失时交给 worker 路由失败，全部满足时交给 worker 执行节点。
@@ -135,7 +135,7 @@ impl<'a> RunIndex<'a> {
         let local_scopes = &self.local_scopes_cache[&join_task.scope_id];
         let local_upstreams = rule
             .local_upstreams
-            .iter()
+            .keys()
             .filter_map(|name| self.tasks_by_name.get(name.as_str()))
             .flatten()
             .copied()
@@ -146,11 +146,11 @@ impl<'a> RunIndex<'a> {
                     .is_none_or(|ids| ids.contains(&tasks[idx].task_id))
             });
 
-        // 本轮上游的失败优先于其他上游的等待。
-        if local_upstreams
-            .clone()
-            .any(|idx| tasks[idx].status == TaskStatus::Failed)
-        {
+        // 同一上游可能经过 Settled，也可能另有直接路径；按建图时确定的传播规则判断。
+        if local_upstreams.clone().any(|idx| {
+            let upstream = &tasks[idx];
+            upstream.status == TaskStatus::Failed && rule.local_upstreams[&upstream.name]
+        }) {
             return Verdict::Failed(UPSTREAM_FAILED_ERR);
         }
 

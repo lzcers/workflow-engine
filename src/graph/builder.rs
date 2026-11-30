@@ -74,6 +74,7 @@ impl<Ctx: Send> GraphBuilder<Ctx> {
             name.clone(),
             GraphNode {
                 slots: node.slots(),
+                join_policy: node.join_policy(),
                 node: Box::new(node),
                 title: title.into(),
                 description: description.into(),

@@ -436,6 +436,76 @@ impl Node<Context> for Item {
 }
 
 #[tokio::test]
+async fn settled_join_waits_for_its_inputs_and_bounds_failure_propagation() {
+    #[derive(Serialize, Deserialize, JoinInput)]
+    struct Input {
+        base: i32,
+        #[join(collect, optional)]
+        extras: Vec<i32>,
+    }
+
+    let engine = Engine::new("sqlite::memory:").await.unwrap();
+    let (completed, mut events) = mpsc::unbounded_channel();
+    let release = Arc::new(Notify::new());
+    let graph = dsl::workflow! {
+        workflow_id: "settled"; title: "Settled JOIN"; context: Context { task: None, completed: Some(completed) };
+        nodes {
+            start => Item,
+            bad => SignalNode { started: Arc::new(Notify::new()), release: None },
+            late => SignalNode { started: Arc::new(Notify::new()), release: Some(release.clone()) },
+            settled => JoinNode::<Input>::settled(),
+            missing => JoinNode::<Input>::settled(),
+            downstream => JoinNode::<Input>::new(),
+            bypass => JoinNode::<Input>::new(),
+        }
+        edges {
+            start -> bad |> |_| -1,
+            start -> late |> |_| 2,
+            start -> settled::base,
+            bad ->* settled::extras,
+            late ->* settled::extras,
+            start -> missing::extras,
+            bad -> missing::base |> |values| values[0],
+            settled -> downstream::base |> |input| input.base,
+            settled -> bypass::base |> |input| input.base,
+            bad ->* bypass::extras,
+        }
+    }.unwrap();
+    let nodes = graph.describe().nodes;
+    let policy = |id: &str| nodes.iter().find(|node| node.id == id).unwrap().join_policy;
+    assert_eq!(policy("settled"), Some(crate::JoinPolicy::Settled));
+    assert_eq!(policy("downstream"), Some(crate::JoinPolicy::Strict));
+    let workflow = engine.make(graph);
+    workflow.submit("start", 1).await.unwrap();
+    let results = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut results = std::collections::HashMap::new();
+        while results.len() < 7 {
+            let (task, result) = events.recv().await.unwrap();
+            if task.name == "bad" {
+                release.notify_one();
+            }
+            results.insert(task.name, result);
+        }
+        results
+    })
+    .await
+    .expect("all JOINs must settle after the failed and delayed producers finish");
+    assert_eq!(results["bad"], Err(NodeError::permanent("source failed")));
+    assert_eq!(results["settled"], Ok(json!({"base": 1, "extras": [2]})));
+    assert_eq!(results["downstream"], Ok(json!({"base": 1, "extras": []})));
+    assert_eq!(
+        results["missing"],
+        Err(NodeError::permanent(
+            "upstream dependency did not contribute"
+        ))
+    );
+    assert_eq!(
+        results["bypass"],
+        Err(NodeError::permanent("upstream dependency failed"))
+    );
+}
+
+#[tokio::test]
 async fn scopes_isolate_shared_join_and_reports_after_out_of_order_sources() {
     for isolated in [false, true] {
         let database = Database::connect("sqlite::memory:").await.unwrap();
