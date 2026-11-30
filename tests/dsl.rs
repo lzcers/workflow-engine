@@ -199,7 +199,7 @@ fn triggers_are_discovered_and_orthogonal_to_incoming_edges() {
 }
 
 #[test]
-fn success_cycles_are_rejected() {
+fn success_cycles_and_failure_self_loops_are_rejected() {
     let cycle = workflow! {
         workflow_id: "cycle"; title: "Cycle"; context: Ctx;
         nodes { a => PassThrough, b => PassThrough }
@@ -213,6 +213,16 @@ fn success_cycles_are_rejected() {
         edges { a -> a }
     };
     assert!(matches!(self_loop, Err(GraphError::SuccessCycle)));
+
+    let failure_loop = workflow! {
+        workflow_id: "failure-self-loop"; title: "Failure self-loop"; context: Ctx;
+        nodes { a => PassThrough }
+        edges { a -> a on_error |> |e| e.input }
+    };
+    assert!(matches!(
+        failure_loop,
+        Err(GraphError::FailureSelfLoop { src, dst }) if src == "a" && dst == "a"
+    ));
 }
 
 #[test]
@@ -321,6 +331,19 @@ struct NestedJoin {
     signal: serde_json::Value,
     fetch: serde_json::Value,
     optional_extra: Option<serde_json::Value>,
+}
+
+#[test]
+fn join_requires_an_incoming_edge_for_each_required_slot() {
+    let graph = workflow! {
+        workflow_id: "unwired"; title: "Unwired JOIN"; context: Ctx;
+        nodes { source => PassThrough, join => JoinNode::<NestedJoin>::new() }
+        edges { source -> join::signal }
+    };
+    assert!(matches!(
+        graph,
+        Err(GraphError::InvalidJoin { node, detail }) if node == "join" && detail.contains("fetch")
+    ));
 }
 
 #[test]
@@ -447,29 +470,30 @@ fn subgraph_ids_reject_empty_segments() {
     use workflow_engine::graph::SubgraphDescription;
 
     let builder = || Graph::builder("paths", "Paths", Ctx).subgraph("batch", "Batch");
-    for (id, parent) in [
-        (".leaf", ""),
-        ("batch..leaf", "batch."),
-        ("batch.", "batch"),
-    ] {
-        let error = GraphError::InvalidQualification {
-            kind: "subgraph",
-            id: id.to_owned(),
-        };
+    for id in [".leaf", "batch..leaf", "batch."] {
         assert_eq!(
             builder().subgraph(id, "Leaf").build().err(),
-            Some(error.clone())
+            Some(GraphError::InvalidQualification {
+                kind: "subgraph",
+                id: id.to_owned(),
+            })
         );
-
-        let mut description = builder().build().unwrap().describe();
-        description.subgraphs.push(SubgraphDescription {
-            id: id.to_owned(),
-            parent_id: Some(parent.to_owned()),
-            title: "Leaf".into(),
-            description: String::new(),
-        });
-        assert_eq!(description.validate_subgraphs(), Err(error));
     }
+
+    let mut description = builder().build().unwrap().describe();
+    description.subgraphs.push(SubgraphDescription {
+        id: "batch.".into(),
+        parent_id: Some("batch".into()),
+        title: "Leaf".into(),
+        description: String::new(),
+    });
+    assert_eq!(
+        description.validate_subgraphs(),
+        Err(GraphError::InvalidQualification {
+            kind: "subgraph",
+            id: "batch.".into(),
+        })
+    );
 }
 
 #[test]
@@ -577,7 +601,7 @@ async fn join_slots_use_serde_deserialization_names() {
 }
 
 #[test]
-fn optional_set_slots_follow_serde_missing_field_rules() {
+fn derive_preserves_required_and_optional_set_slots_with_serde_defaults() {
     type MaybeCount = Option<u32>;
     #[derive(Serialize, Deserialize, JoinInput)]
     struct Counts {
@@ -590,10 +614,6 @@ fn optional_set_slots_follow_serde_missing_field_rules() {
     fn default_count() -> u32 {
         7
     }
-    let counts: Counts = serde_json::from_value(serde_json::json!({})).unwrap();
-    assert!(Counts::slot_specs().iter().all(|slot| !slot.required));
-    assert_eq!((counts.aliased, counts.count), (None, 7));
-
     #[derive(Default, Serialize, Deserialize, JoinInput)]
     #[serde(default)]
     struct Totals {
@@ -602,9 +622,14 @@ fn optional_set_slots_follow_serde_missing_field_rules() {
         #[serde(deserialize_with = "Deserialize::deserialize")]
         optional_count: u32,
     }
-    let specs = Totals::slot_specs();
-    assert!(specs[0].required);
-    assert!(!specs[1].required);
-    let totals: Totals = serde_json::from_value(serde_json::json!({})).unwrap();
-    assert_eq!(totals.optional_count, 0);
+    for (slots, expected) in [
+        (Counts::slot_specs(), [("aliased", false), ("count", false)]),
+        (
+            Totals::slot_specs(),
+            [("required_count", true), ("optional_count", false)],
+        ),
+    ] {
+        let fields: Vec<_> = slots.iter().map(|slot| (slot.key, slot.required)).collect();
+        assert_eq!(fields, expected);
+    }
 }

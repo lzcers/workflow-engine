@@ -1,7 +1,7 @@
 //! 真实存储上的嵌套进入、退出、XOR-Merge、JOIN 隔离与恢复；同一图验证 SQLite 与 PostgreSQL。
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use std::{marker::PhantomData, sync::Arc, time::Duration};
+use std::{collections::HashMap, marker::PhantomData, sync::Arc, time::Duration};
 use tokio::sync::{Semaphore, mpsc};
 use workflow_engine::{
     Edge, Engine, Failed, Graph, JoinInput, JoinNode, Node, NodeContext, NodeError, TaskRecord,
@@ -213,21 +213,22 @@ async fn recover_nested(url: &str) {
     }
     .unwrap();
     let _workflow = engine.make(graph);
-    let records = tokio::time::timeout(Duration::from_secs(8), async {
-        let mut records = Vec::new();
-        while records.len() < 3 {
-            records.push(receiver.recv().await.unwrap());
+    let tasks = tokio::time::timeout(Duration::from_secs(8), async {
+        let mut tasks = HashMap::new();
+        for _ in 0..3 {
+            let (task, _) = receiver.recv().await.unwrap();
+            tasks.insert(task.name.clone(), task);
         }
-        records
+        tasks
     })
     .await
     .expect("restart must restore ancestors from scopes and resume the old task");
-    assert_eq!(
-        records.iter().map(|r| r.0.scope_id).collect::<Vec<_>>(),
-        vec![Some(scopes[1].scope_id), Some(scopes[0].scope_id), None]
-    );
-    assert_eq!(records[0].0.attempt, 2);
-    assert_eq!(records[0].0.task_id, scopes[1].trigger_task_id);
+    let start = &tasks["outer.inner.start"];
+    assert_eq!(start.scope_id, Some(scopes[1].scope_id));
+    assert_eq!(start.attempt, 2);
+    assert_eq!(start.task_id, scopes[1].trigger_task_id);
+    assert_eq!(tasks["outer.report"].scope_id, Some(scopes[0].scope_id));
+    assert_eq!(tasks["finish"].scope_id, None);
     assert_eq!(
         read_scopes(url, &workflow_id).await.len(),
         2,
@@ -243,37 +244,40 @@ async fn nested(url: &str) {
         results,
     }));
     let run = workflow.submit("start", vec![1, 2, 3]).await.unwrap();
-    let records = tokio::time::timeout(Duration::from_secs(12), async {
-        let mut records = Vec::new();
+    let (reports, mut collected) = tokio::time::timeout(Duration::from_secs(12), async {
+        let mut reports = Vec::new();
+        let mut collected = None;
         loop {
-            let result = receiver.recv().await.unwrap();
-            let end = result.0.name == "finish";
-            records.push(result);
-            if end {
-                break records;
+            let (task, output) = receiver.recv().await.unwrap();
+            assert_eq!(task.run_id, run.run_id);
+            match task.name.as_str() {
+                "analysis.report" => reports.push((task.scope_id.unwrap(), output)),
+                "finish" => {
+                    assert_eq!(task.scope_id, None);
+                    collected = Some(output["reports"].as_array().unwrap().clone());
+                }
+                _ => {}
+            }
+            if reports.len() == 3
+                && let Some(outputs) = collected.take()
+            {
+                break (reports, outputs);
             }
         }
     })
     .await
     .expect("all three nested invocations must complete and collect");
-    let reports: Vec<_> = records
-        .iter()
-        .filter(|(task, _)| task.name == "analysis.report")
-        .collect();
-    assert_eq!(reports.len(), 3);
-    let mut ids = Vec::new();
-    for (task, output) in reports {
-        assert_eq!(task.run_id, run.run_id);
-        assert_eq!(output["daily"], output["indicators"]["left"]);
-        assert_eq!(output["daily"], output["indicators"]["right"]);
-        ids.push(task.scope_id.unwrap());
-    }
+    let (mut ids, mut outputs): (Vec<_>, Vec<_>) = reports.into_iter().unzip();
     ids.sort();
     ids.dedup();
     assert_eq!(ids.len(), 3);
-    let (finished, output) = records.last().unwrap();
-    assert_eq!(finished.scope_id, None);
-    assert_eq!(output["reports"].as_array().unwrap().len(), 3);
+    let expected: Vec<_> = (1..=3)
+        .map(|n| json!({"daily": n, "indicators": {"left": n, "right": n}}))
+        .collect();
+    outputs.sort_by_key(|report| report["daily"].as_i64().unwrap());
+    collected.sort_by_key(|report| report["daily"].as_i64().unwrap());
+    assert_eq!(outputs, expected);
+    assert_eq!(collected, expected);
     let scopes = read_scopes(url, "nested-subgraphs").await;
     let scopes: Vec<_> = scopes.iter().filter(|s| s.run_id == run.run_id).collect();
     assert_eq!(
@@ -351,10 +355,15 @@ async fn entry_and_isolated_expansion(url: &str) {
     })
     .await
     .expect("parallel ->+ edges must create independent invocations");
+    let mut pairs = Vec::new();
     for (task, value) in outputs {
         assert_eq!(task.scope_id, None);
-        assert_eq!(value["daily"], value["mfi"]);
+        assert_eq!(task.run_id, run.run_id);
+        let signal: SignalJoin = serde_json::from_value(value).unwrap();
+        pairs.push((signal.daily, signal.mfi));
     }
+    pairs.sort_unstable();
+    assert_eq!(pairs, [(4, 4), (4, 4), (5, 5), (5, 5)]);
     let scopes = read_scopes(url, "entry-subgraphs").await;
     assert_eq!(
         scopes
@@ -503,11 +512,12 @@ async fn waits_for_later_upstream_tasks(url: &str) {
     .await
     .expect("another workflow's JOIN must ignore its unrelated blocked producer");
     assert_eq!(other_output, json!({"values": [3]}));
-    assert!(
-        tokio::time::timeout(Duration::from_millis(1200), receiver.recv())
+    assert_eq!(
+        read_task_status(url, workflow.graph().workflow_id(), "joined")
             .await
-            .is_err(),
-        "JOIN must keep collecting across a scheduler poll while its producer is running"
+            .as_deref(),
+        Some("collecting"),
+        "JOIN must keep collecting while its producer is running"
     );
     release.add_permits(1);
     let output = tokio::time::timeout(Duration::from_secs(8), async {
@@ -770,7 +780,7 @@ async fn sqlite_nested_scopes_and_entry_correlation() {
     entry_and_isolated_expansion(&url).await;
     recover_nested(&url).await;
     waits_for_later_upstream_tasks(&url).await;
-    retry_and_recovery_join(&url).await;
+    failure_routes_and_optional_join_slots(&url).await;
     shared_store_uses_each_graphs_join_rules(&url).await;
     join_wait_cycles(&url).await;
     reentry_starts_a_separate_join(&url).await;
@@ -797,7 +807,7 @@ async fn postgres_nested_scopes_and_entry_correlation() {
     entry_and_isolated_expansion(&url).await;
     recover_nested(&url).await;
     waits_for_later_upstream_tasks(&url).await;
-    retry_and_recovery_join(&url).await;
+    failure_routes_and_optional_join_slots(&url).await;
     shared_store_uses_each_graphs_join_rules(&url).await;
     join_wait_cycles(&url).await;
     reentry_starts_a_separate_join(&url).await;
@@ -843,11 +853,13 @@ struct FallbackAndOptionalJoin {
     #[join(optional)]
     #[serde(default)]
     count: u32,
+    #[join(collect, optional)]
+    counts: Vec<u32>,
     /// 必填槽位通过 XOR 条件分支汇聚（槽位驱动就绪的核心正交能力）。
     xor_result: String,
 }
 
-async fn retry_and_recovery_join(url: &str) {
+async fn failure_routes_and_optional_join_slots(url: &str) {
     let engine = Engine::new(url).await.unwrap();
     let (results, mut receiver) = mpsc::unbounded_channel();
     let graph = workflow! {
@@ -876,6 +888,7 @@ async fn retry_and_recovery_join(url: &str) {
             start -> joined::aliased_branch when(|v| *v < 0) |> |_| None,
             maybe -> joined::aliased_branch,
             maybe -> joined::count,
+            maybe -> joined::counts,
             // XOR-Merge：两条互斥条件分支汇入同一个必填槽 xor_result: String。
             start -> pos_branch when(|v| *v >= 0),
             start -> neg_branch when(|v| *v < 0),
@@ -908,6 +921,7 @@ async fn retry_and_recovery_join(url: &str) {
             aliased_branch: None,
             defaulted_alias: Some(7),
             count: 0,
+            counts: vec![],
             xor_result: "neg:-1".into(),
         }
     );
@@ -933,6 +947,7 @@ async fn retry_and_recovery_join(url: &str) {
             aliased_branch: Some(2),
             defaulted_alias: None,
             count: 2,
+            counts: vec![2],
             xor_result: "pos:2".into(),
         }
     );
@@ -972,7 +987,12 @@ async fn retry_and_recovery_join(url: &str) {
             let (task, output) = z_rx.recv().await.unwrap();
             if task.name == "joined" {
                 assert_eq!(task.input, json!({"a":1}));
-                assert_eq!(output, json!(NodeError::permanent("upstream dependency did not contribute")));
+                assert_eq!(
+                    output,
+                    json!(NodeError::permanent(
+                        "upstream dependency did not contribute"
+                    ))
+                );
                 break;
             }
         }

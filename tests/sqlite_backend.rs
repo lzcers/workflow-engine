@@ -3,10 +3,10 @@
 use std::{sync::Arc, time::Duration};
 
 use serde_json::{Value, json};
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{Notify, Semaphore, mpsc};
 use workflow_engine::{
     Engine, EngineError, Graph, Node, NodeContext, NodeError, TaskRecord, TaskStatus, Trigger,
-    graph::NodeKind,
+    WorkerOptions, graph::NodeKind,
 };
 
 #[derive(Default)]
@@ -315,24 +315,24 @@ async fn workflows_with_different_contexts_execute_on_submit_independently() {
     assert_eq!(output, json!(51));
 }
 
+struct Block {
+    started: mpsc::UnboundedSender<i32>,
+    release: Arc<Semaphore>,
+}
+
+impl<Ctx: NodeContext> Node<Ctx> for Block {
+    type In = i32;
+    type Out = i32;
+
+    async fn execute(&self, _: &mut Ctx, input: i32) -> Result<i32, NodeError> {
+        self.started.send(input).unwrap();
+        self.release.acquire().await.unwrap().forget();
+        Ok(input)
+    }
+}
+
 #[tokio::test]
-async fn workflow_shares_slots_and_supports_cancel_and_run_task_limit() {
-    struct Block {
-        started: mpsc::UnboundedSender<i32>,
-        release: Arc<Semaphore>,
-    }
-
-    impl Node<Context> for Block {
-        type In = i32;
-        type Out = i32;
-
-        async fn execute(&self, _: &mut Context, input: i32) -> Result<i32, NodeError> {
-            self.started.send(input).unwrap();
-            self.release.acquire().await.unwrap().forget();
-            Ok(input)
-        }
-    }
-
+async fn submitted_runs_share_the_workflows_eight_default_slots() {
     let engine = Engine::new("sqlite::memory:").await.unwrap();
     let (started, mut starts) = mpsc::unbounded_channel();
     let (completed, mut completions) = mpsc::unbounded_channel();
@@ -355,51 +355,130 @@ async fn workflow_shares_slots_and_supports_cancel_and_run_task_limit() {
     .build()
     .unwrap();
     let workflow = engine.make(graph);
-    let runs = tokio::time::timeout(
-        Duration::from_secs(5),
-        futures::future::join_all((0..12).map(|input| workflow.submit("start", input))),
-    )
-    .await
-    .expect("concurrent submissions return without waiting for blocked nodes");
-    let mut submitted_runs: Vec<_> = runs.into_iter().map(|run| run.unwrap().run_id).collect();
-    let mut inputs = tokio::time::timeout(Duration::from_secs(5), async {
-        let mut inputs = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let runs =
+            futures::future::join_all((0..12).map(|input| workflow.submit("start", input))).await;
+        let mut expected: Vec<_> = runs
+            .into_iter()
+            .enumerate()
+            .map(|(input, run)| (run.unwrap().run_id, json!(input)))
+            .collect();
         for _ in 0..8 {
-            inputs.push(starts.recv().await.unwrap());
+            starts.recv().await.unwrap();
         }
-        inputs
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), starts.recv())
+                .await
+                .is_err(),
+            "the ninth run must wait for a shared slot"
+        );
+
+        release.add_permits(1);
+        starts
+            .recv()
+            .await
+            .expect("one completion must free a slot");
+        release.add_permits(11);
+        let mut actual = Vec::new();
+        for _ in 0..12 {
+            let (task, output) = completions.recv().await.unwrap();
+            actual.push((task.run_id, output));
+        }
+        expected.sort_by_key(|(id, _)| *id);
+        actual.sort_by_key(|(id, _)| *id);
+        assert_eq!(actual, expected);
     })
     .await
-    .expect("all runs share the workflow's eight execution slots");
-    let ninth = tokio::time::timeout(Duration::from_millis(100), starts.recv()).await;
-    assert!(ninth.is_err(), "the ninth run must wait for a shared slot");
-    release.add_permits(1);
-    inputs.push(
-        tokio::time::timeout(Duration::from_secs(5), starts.recv())
-            .await
-            .expect("completion frees a slot for the next run")
-            .unwrap(),
+    .expect("all twelve runs must complete as shared slots become available");
+}
+
+#[tokio::test]
+async fn slow_callbacks_free_execution_slots_and_shutdown_drains_in_flight_work() {
+    #[derive(Clone)]
+    struct Callbacks {
+        first_started: Arc<Notify>,
+        release_first: Arc<Notify>,
+        finished: mpsc::UnboundedSender<Value>,
+    }
+
+    impl NodeContext for Callbacks {
+        async fn fork(&self, _: &TaskRecord) -> Self {
+            self.clone()
+        }
+
+        async fn on_success(&mut self, _: &TaskRecord, output: &Value) {
+            if output == &json!(1) {
+                self.first_started.notify_one();
+                self.release_first.notified().await;
+            }
+            self.finished.send(output.clone()).unwrap();
+        }
+    }
+
+    let engine = Engine::new("sqlite::memory:").await.unwrap();
+    let (started, mut starts) = mpsc::unbounded_channel();
+    let release_node = Arc::new(Semaphore::new(0));
+    let (finished, mut finishes) = mpsc::unbounded_channel();
+    let first_started = Arc::new(Notify::new());
+    let release_first = Arc::new(Notify::new());
+    let graph = Graph::builder(
+        "drain",
+        "Drain",
+        Callbacks {
+            first_started: first_started.clone(),
+            release_first: release_first.clone(),
+            finished,
+        },
+    )
+    .node(
+        "work",
+        Block {
+            started,
+            release: release_node.clone(),
+        },
+    )
+    .build()
+    .unwrap();
+    let workflow = engine.make_with(
+        graph,
+        WorkerOptions {
+            max_concurrency: 1,
+            ..Default::default()
+        },
     );
 
-    release.add_permits(11);
-    let mut completed_runs = tokio::time::timeout(Duration::from_secs(5), async {
-        for _ in 0..3 {
-            inputs.push(starts.recv().await.unwrap());
-        }
-        let mut completed_runs = Vec::new();
-        for _ in 0..12 {
-            let (task, _) = completions.recv().await.unwrap();
-            completed_runs.push(task.run_id);
-        }
-        completed_runs
+    let mut shutdown = tokio::time::timeout(Duration::from_secs(5), async {
+        workflow.submit("work", 1).await.unwrap();
+        assert_eq!(starts.recv().await, Some(1));
+        release_node.add_permits(1);
+        first_started.notified().await;
+        workflow.submit("work", 2).await.unwrap();
+        assert_eq!(starts.recv().await, Some(2));
+        workflow.submit("work", 3).await.unwrap();
+
+        let mut shutdown = Box::pin(workflow.shutdown());
+        assert!(futures::poll!(&mut shutdown).is_pending());
+        release_node.add_permits(1);
+        assert_eq!(finishes.recv().await, Some(json!(2)));
+        shutdown
     })
     .await
-    .expect("all submitted runs execute and settle as slots become available");
-    inputs.sort_unstable();
-    assert_eq!(inputs, (0..12).collect::<Vec<_>>());
-    submitted_runs.sort_unstable();
-    completed_runs.sort_unstable();
-    assert_eq!(completed_runs, submitted_runs);
-    submitted_runs.dedup();
-    assert_eq!(submitted_runs.len(), 12);
+    .expect("the second task must execute and settle while the first callback is blocked");
+
+    // Only the first callback remains. Advance past the lease without a wall-clock wait.
+    tokio::time::pause();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1000), &mut shutdown)
+            .await
+            .is_err()
+    );
+    release_first.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), shutdown)
+        .await
+        .expect("shutdown must drain the released callback");
+    assert_eq!(finishes.try_recv().unwrap(), json!(1));
+    assert!(
+        starts.try_recv().is_err(),
+        "shutdown must leave the third task queued"
+    );
 }

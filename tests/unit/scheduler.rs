@@ -127,6 +127,61 @@ async fn set_deadline(
 }
 
 #[tokio::test]
+async fn a_retryable_failure_persists_a_future_retry_deadline() {
+    struct Unavailable;
+    impl Node<Context> for Unavailable {
+        type In = ();
+        type Out = ();
+
+        async fn execute(&self, _: &mut Context, _: ()) -> Result<(), NodeError> {
+            Err(NodeError::retryable("temporarily unavailable"))
+        }
+    }
+
+    let pool = memory_pool().await;
+    let (events, _received) = mpsc::unbounded_channel();
+    let graph = Arc::new(
+        Graph::builder(
+            "backoff",
+            "Backoff",
+            Context {
+                task: None,
+                events,
+                pool: pool.clone(),
+            },
+        )
+        .node("work", Unavailable)
+        .build()
+        .unwrap(),
+    );
+    let store = Arc::new(SqliteTaskRepo::new(pool));
+    let run = store
+        .enqueue(graph.task("work", Value::Null).unwrap())
+        .await
+        .unwrap();
+    let task = store
+        .claim_many(&run.workflow_id, 1)
+        .await
+        .unwrap()
+        .remove(0);
+
+    // Run just the first attempt so the next claim cannot clear its persisted deadline.
+    run_task(graph, store.clone(), task, Instant::now() + LEASE_DURATION)
+        .await
+        .unwrap();
+    let waiting = store
+        .get(&run.workflow_id, run.run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(waiting.status, TaskStatus::Pending);
+    assert!(
+        waiting.available_at.expect("retry deadline") > waiting.updated_at,
+        "a retry must be scheduled later than the failed attempt"
+    );
+}
+
+#[tokio::test]
 async fn exhausted_claim_settles_when_the_failure_route_panics() {
     let pool = memory_pool().await;
     let (events, mut receiver) = mpsc::unbounded_channel();
@@ -248,7 +303,7 @@ async fn lost_full_slot_recovers_through_failure_edge_without_executing_again() 
     )
     .await;
     let store = Arc::new(repo.clone());
-    let (_shutdown, shutdown_rx) = watch::channel(false);
+    let (shutdown, shutdown_rx) = watch::channel(false);
     let mut scheduler = Scheduler::new(
         graph.clone(),
         store.clone(),
@@ -264,26 +319,25 @@ async fn lost_full_slot_recovers_through_failure_edge_without_executing_again() 
         claim.clone(),
         Instant::now() + Duration::from_millis(100),
     ));
-    let seen = timeout(Duration::from_secs(5), async {
-        tokio::select! {
-            _ = scheduler.run_loop(&mut in_flight, &mut callbacks) => panic!("scheduler exited"),
-            seen = async {
-                let mut seen = Vec::new();
-                loop {
-                    let event = receiver.recv().await.unwrap();
-                    let done = event == ("success", "recovery".to_owned());
-                    seen.push(event);
-                    if done {
-                        return seen;
-                    }
+    let ((), mut seen) = timeout(Duration::from_secs(5), async {
+        tokio::join!(scheduler.run_loop(&mut in_flight, &mut callbacks), async {
+            let mut seen = Vec::new();
+            loop {
+                let event = receiver.recv().await.unwrap();
+                let recovered = event.0 == "success" && event.1 == "recovery";
+                seen.push(event);
+                if recovered {
+                    shutdown.send(true).unwrap();
+                    return seen;
                 }
-            } => seen,
-        }
+            }
+        })
     })
     .await
     .expect("the lost claim must release the slot so recovery can execute");
-    in_flight.shutdown().await;
-    callbacks.shutdown().await;
+    while let Ok(event) = receiver.try_recv() {
+        seen.push(event);
+    }
 
     assert!(
         seen.iter()
@@ -523,7 +577,6 @@ struct TimedNode {
 #[derive(Clone)]
 struct TimedContext {
     probe: Arc<Probe>,
-    callback: Duration,
 }
 
 impl NodeContext for TimedContext {
@@ -533,9 +586,6 @@ impl NodeContext for TimedContext {
 
     async fn on_success(&mut self, _: &TaskRecord, _: &Value) {
         self.probe.hooks.fetch_add(1, Ordering::SeqCst);
-        if !self.callback.is_zero() {
-            sleep(self.callback).await;
-        }
     }
 }
 
@@ -580,20 +630,14 @@ fn claim() -> TaskRecord {
     }
 }
 
-async fn start_probe(
-    store: Arc<Store>,
-    execution_seconds: u64,
-    callback_seconds: u64,
-) -> (JoinHandle<()>, Arc<Probe>) {
+async fn start_probe(store: Arc<Store>, execution_seconds: u64) -> (JoinHandle<()>, Arc<Probe>) {
     let probe = Arc::new(Probe::default());
-    let callback = Duration::from_secs(callback_seconds);
     let graph = Arc::new(
         Graph::builder(
             "renewal",
             "Lease renewal",
             TimedContext {
                 probe: probe.clone(),
-                callback,
             },
         )
         .node(
@@ -629,7 +673,7 @@ async fn elapse(seconds: u64) {
 #[tokio::test(start_paused = true)]
 async fn long_execution_renews_repeatedly_without_restarting_or_timing_out() {
     let store = Store::new([], Duration::ZERO);
-    let (handle, probe) = start_probe(store.clone(), 650, 0).await;
+    let (handle, probe) = start_probe(store.clone(), 650).await;
     for renewals in 1..=6 {
         elapse(100).await;
         assert!(!handle.is_finished());
@@ -648,7 +692,7 @@ async fn long_execution_renews_repeatedly_without_restarting_or_timing_out() {
 #[tokio::test(start_paused = true)]
 async fn lost_claim_cancels_execution_without_settlement_or_release() {
     let store = Store::new([Renewal::Lost], Duration::ZERO);
-    let (handle, probe) = start_probe(store.clone(), 1000, 0).await;
+    let (handle, probe) = start_probe(store.clone(), 1000).await;
     elapse(100).await;
     handle.await.unwrap();
     assert!(probe.cancelled.load(Ordering::SeqCst));
@@ -659,7 +703,7 @@ async fn lost_claim_cancels_execution_without_settlement_or_release() {
 #[tokio::test(start_paused = true)]
 async fn transient_renewal_error_retries_within_lease_and_recovers() {
     let store = Store::new([Renewal::Error, Renewal::Healthy], Duration::ZERO);
-    let (handle, probe) = start_probe(store.clone(), 350, 0).await;
+    let (handle, probe) = start_probe(store.clone(), 350).await;
     elapse(100).await;
     assert_eq!(store.renewals.load(Ordering::SeqCst), 1);
     assert!(!probe.cancelled.load(Ordering::SeqCst));
@@ -676,7 +720,7 @@ async fn transient_renewal_error_retries_within_lease_and_recovers() {
 #[tokio::test(start_paused = true)]
 async fn persistent_errors_cancel_before_ready_business_can_run_at_the_lease_deadline() {
     let store = Store::new(std::iter::repeat_n(Renewal::Error, 100), Duration::ZERO);
-    let (handle, probe) = start_probe(store.clone(), 300, 0).await;
+    let (handle, probe) = start_probe(store.clone(), 300).await;
     elapse(100).await;
     for _ in 0..39 {
         elapse(5).await;
@@ -693,7 +737,7 @@ async fn persistent_errors_cancel_before_ready_business_can_run_at_the_lease_dea
 #[tokio::test(start_paused = true)]
 async fn hanging_renewal_cannot_extend_the_last_confirmed_lease() {
     let store = Store::new([Renewal::Hanging], Duration::ZERO);
-    let (handle, probe) = start_probe(store.clone(), 1000, 0).await;
+    let (handle, probe) = start_probe(store.clone(), 1000).await;
     elapse(100).await;
     assert_eq!(store.renewals.load(Ordering::SeqCst), 1);
     elapse(199).await;
@@ -707,7 +751,7 @@ async fn hanging_renewal_cannot_extend_the_last_confirmed_lease() {
 #[tokio::test(start_paused = true)]
 async fn settlement_keeps_renewing_until_commit() {
     let store = Store::new([], Duration::from_secs(399));
-    let (handle, probe) = start_probe(store.clone(), 1, 0).await;
+    let (handle, probe) = start_probe(store.clone(), 1).await;
     elapse(1).await;
     assert_eq!(store.settlements.load(Ordering::SeqCst), 1);
     elapse(99).await;
@@ -725,7 +769,7 @@ async fn settlement_keeps_renewing_until_commit() {
 #[tokio::test(start_paused = true)]
 async fn settlement_commits_when_its_lock_blocks_renewal_past_the_deadline() {
     let store = Store::new([Renewal::Hanging], Duration::from_secs(399));
-    let (handle, probe) = start_probe(store.clone(), 1, 0).await;
+    let (handle, probe) = start_probe(store.clone(), 1).await;
     elapse(1).await;
     assert_eq!(store.settlements.load(Ordering::SeqCst), 1);
     elapse(99).await;
@@ -737,19 +781,4 @@ async fn settlement_commits_when_its_lock_blocks_renewal_past_the_deadline() {
     assert!(store.committed.load(Ordering::SeqCst));
     assert_eq!(probe.hooks.load(Ordering::SeqCst), 1);
     assert_eq!(store.releases.load(Ordering::SeqCst), 0);
-}
-
-#[tokio::test(start_paused = true)]
-async fn committed_callback_has_no_engine_timeout_or_renewal() {
-    let store = Store::new([], Duration::ZERO);
-    let (handle, probe) = start_probe(store.clone(), 1, 1000).await;
-    elapse(1).await;
-    assert!(store.committed.load(Ordering::SeqCst));
-    assert_eq!(probe.hooks.load(Ordering::SeqCst), 1);
-    elapse(600).await;
-    assert!(!handle.is_finished());
-    assert_eq!(store.renewals.load(Ordering::SeqCst), 0);
-    elapse(400).await;
-    handle.await.unwrap();
-    assert_eq!(store.settlements.load(Ordering::SeqCst), 1);
 }

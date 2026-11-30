@@ -17,12 +17,12 @@ use crate::graph::{
 use crate::task::{
     Dispatch, MAX_ATTEMPTS, SettlementRules, Successor, TaskStore, store::FanoutSource,
 };
-use crate::{TaskRecord, TaskStatus};
+use crate::{Database, Task, TaskRecord, TaskStatus};
 
 use crate::backend::graph_fixture::graph as build_graph;
 
 #[tokio::test]
-async fn listener_receives_notifications_while_the_only_task_connection_is_in_use() {
+async fn listener_wakes_for_committed_submissions_while_the_only_task_connection_is_in_use() {
     let Some(db) = connect_test().await else {
         return;
     };
@@ -32,35 +32,62 @@ async fn listener_receives_notifications_while_the_only_task_connection_is_in_us
         .await
         .unwrap();
     let mut task_connection = pool.acquire().await.unwrap();
-    let payload = uuid::Uuid::new_v4().to_string();
-    let expected = payload.clone();
-    let received = Arc::new(tokio::sync::Notify::new());
-    let signal = received.clone();
+    let prefix = uuid::Uuid::new_v4().to_string();
+    let ready = format!("{prefix}-ready");
+    let rolled_back = format!("{prefix}-rollback");
+    let committed = format!("{prefix}-commit");
+    let (signal, mut notifications) = tokio::sync::mpsc::unbounded_channel();
     let listener = super::super::spawn_wake_listener(
         pool.clone(),
         Arc::new(move |id| {
-            if id == expected {
-                signal.notify_one();
+            if id.starts_with(&prefix) {
+                signal.send(id.to_owned()).unwrap();
             }
             true
         }),
     );
+    // LISTEN starts asynchronously. Confirm the subscription before testing the host transaction.
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             sqlx::query("SELECT pg_notify($1, $2)")
                 .bind(super::super::PG_NOTIFY_CHANNEL)
-                .bind(&payload)
+                .bind(&ready)
                 .execute(&mut *task_connection)
                 .await
                 .unwrap();
             tokio::select! {
-                _ = received.notified() => break,
+                _ = notifications.recv() => break,
                 _ = tokio::time::sleep(Duration::from_millis(20)) => {}
             }
         }
     })
     .await
     .expect("the listener must have its own connection");
+
+    let mut tx = db.pool().begin().await.unwrap();
+    Database::in_transaction(&mut tx)
+        .submit(Task::new(rolled_back, "entry", json!(1)))
+        .await
+        .unwrap();
+    tx.rollback().await.unwrap();
+
+    let mut tx = db.pool().begin().await.unwrap();
+    Database::in_transaction(&mut tx)
+        .submit(Task::new(&committed, "entry", json!(2)))
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let wake = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let notification = notifications.recv().await.unwrap();
+            if notification != ready {
+                break notification;
+            }
+        }
+    })
+    .await
+    .expect("committing the host transaction must wake the listener");
+    assert_eq!(wake, committed);
     drop(task_connection);
     pool.close().await;
     tokio::time::timeout(Duration::from_secs(2), listener)
@@ -217,7 +244,6 @@ async fn submitted_tasks_follow_workflow_and_claim_attempt() {
         &[("analysis.entry", "finish")],
     );
     let mut tx = pool.begin().await.unwrap();
-    use crate::Database;
     let task = graph.task("analysis.entry", json!(1)).unwrap();
     let submitted = Database::in_transaction(&mut tx)
         .submit(task)
@@ -642,10 +668,7 @@ async fn fail_and_enqueue_marks_superseded_or_failed_atomically() {
             .unwrap()
             .unwrap();
         let expected = if dependent.name == "audio_join" && dependent.run_id == failed.run_id {
-            assert_eq!(
-                settled.error.as_deref(),
-                Some("upstream dependency failed")
-            );
+            assert_eq!(settled.error.as_deref(), Some("upstream dependency failed"));
             TaskStatus::Pending
         } else {
             dependent.status
@@ -670,18 +693,38 @@ async fn releasing_a_claim_stays_in_its_workflow() {
     repo.release_claim(&our_claim, Some("worker interrupted"), None)
         .await
         .unwrap();
-    let released = repo.get("release_ours", ours.task_id).await.unwrap().unwrap();
+    let released = repo
+        .get("release_ours", ours.task_id)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(released.error.as_deref(), Some("worker interrupted"));
     let reclaimed = repo.claim_many("release_ours", 5).await.unwrap();
     assert_eq!(reclaimed.len(), 1);
     assert_eq!(reclaimed[0].task_id, ours.task_id);
     assert_eq!(reclaimed[0].attempt, 2);
     assert!(reclaimed[0].error.is_none());
-    repo.schedule_retry(&reclaimed[0], "transient error", Duration::ZERO)
+    repo.schedule_retry(&reclaimed[0], "transient error", Duration::from_secs(600))
         .await
         .unwrap();
-    let pending = repo.get("release_ours", ours.task_id).await.unwrap().unwrap();
+    let pending = repo
+        .get("release_ours", ours.task_id)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(pending.error.as_deref(), Some("transient error"));
+    let workflows = [ours.workflow_id.clone(), other.workflow_id.clone()];
+    assert!(repo.ready_workflows(&workflows).await.unwrap().is_empty());
+    assert!(repo.claim_many("release_ours", 1).await.unwrap().is_empty());
+    sqlx::query("UPDATE tasks SET available_at = clock_timestamp() WHERE task_id = $1")
+        .bind(ours.task_id)
+        .execute(database.pool())
+        .await
+        .unwrap();
+    assert_eq!(
+        repo.ready_workflows(&workflows).await.unwrap(),
+        ["release_ours"]
+    );
     let retried = repo.claim_many("release_ours", 1).await.unwrap().remove(0);
     assert_eq!(retried.attempt, 3);
     assert!(retried.error.is_none());
@@ -1417,10 +1460,7 @@ async fn scoped_fanout_joins_and_failures_stay_within_their_branch() {
         let expected = if join.scope_id == scopes[0].scope_id {
             TaskStatus::Succeeded
         } else {
-            assert_eq!(
-                join.error.as_deref(),
-                Some("upstream dependency failed")
-            );
+            assert_eq!(join.error.as_deref(), Some("upstream dependency failed"));
             TaskStatus::Pending
         };
         assert_eq!(join.status, expected);

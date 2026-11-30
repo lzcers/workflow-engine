@@ -9,19 +9,19 @@ use tokio::sync::{Notify, mpsc, watch};
 
 use crate::backend::task_fixture::TaskSeed;
 use crate::{
-    JoinInput,
+    Engine, JoinInput,
     backend::sqlite::{SqliteTaskRepo, migrate},
     database::{Database, DatabasePool},
     dsl,
     graph::{JoinNode, Node, NodeContext, NodeError},
     scheduler::Scheduler,
-    task::{TaskRecord, TaskStatus, TaskStore},
+    task::{MAX_ATTEMPTS, TaskRecord, TaskStatus, TaskStore},
 };
 
 #[derive(Default)]
 struct Context {
     task: Option<TaskRecord>,
-    completed: Option<mpsc::UnboundedSender<(TaskRecord, Value)>>,
+    completed: Option<mpsc::UnboundedSender<(TaskRecord, Result<Value, NodeError>)>>,
 }
 
 impl NodeContext for Context {
@@ -34,7 +34,13 @@ impl NodeContext for Context {
 
     async fn on_success(&mut self, task: &TaskRecord, output: &Value) {
         if let Some(completed) = &self.completed {
-            let _ = completed.send((task.clone(), output.clone()));
+            let _ = completed.send((task.clone(), Ok(output.clone())));
+        }
+    }
+
+    async fn on_error(&mut self, task: &TaskRecord, error: &NodeError) {
+        if let Some(completed) = &self.completed {
+            let _ = completed.send((task.clone(), Err(error.clone())));
         }
     }
 }
@@ -53,6 +59,101 @@ impl Node<Context> for AddOne {
         assert_eq!(task.input, json!(input));
         assert_eq!(task.status, TaskStatus::Running);
         Ok(input + 1)
+    }
+}
+
+#[tokio::test]
+async fn retryable_nodes_recover_or_route_failure_only_at_the_attempt_limit() {
+    struct RetryNode(std::sync::mpsc::Sender<i32>);
+    impl Node<Context> for RetryNode {
+        type In = i32;
+        type Out = i32;
+
+        async fn execute(&self, ctx: &mut Context, failures: i32) -> Result<i32, NodeError> {
+            let attempt = ctx.task.as_ref().unwrap().attempt;
+            self.0.send(attempt).unwrap();
+            if attempt <= failures {
+                Err(NodeError::retryable(format!("attempt {attempt}")))
+            } else {
+                Ok(attempt)
+            }
+        }
+    }
+
+    for failures in [1, MAX_ATTEMPTS] {
+        let engine = Engine::new("sqlite::memory:").await.unwrap();
+        let (attempt_tx, attempts) = std::sync::mpsc::channel();
+        let (completed, mut callbacks) = mpsc::unbounded_channel();
+        let graph = dsl::workflow! {
+            workflow_id: "retry"; title: "Retry"; context: Context { task: None, completed: Some(completed) };
+            nodes { source => RetryNode(attempt_tx), handler => AddOne }
+            edges { source -> handler on_error |> |e| e.input }
+        }.unwrap();
+        let workflow = engine.make(graph);
+        let run = workflow.submit("source", failures).await.unwrap();
+        let exhausted = failures == MAX_ATTEMPTS;
+        let mut events = tokio::time::timeout(Duration::from_secs(12), async {
+            let mut events = Vec::new();
+            loop {
+                let (task, result) = callbacks.recv().await.unwrap();
+                let finished = if exhausted {
+                    task.name == "handler"
+                } else {
+                    result.is_ok()
+                };
+                events.push((task.name, task.attempt, result));
+                if finished {
+                    break events;
+                }
+            }
+        })
+        .await
+        .expect("retry must reach its terminal outcome");
+        workflow.shutdown().await;
+        while let Ok((task, result)) = callbacks.try_recv() {
+            events.push((task.name, task.attempt, result));
+        }
+        events.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let pool = match engine.database().pool() {
+            DatabasePool::Sqlite(pool) => pool.clone(),
+            #[cfg(feature = "pg")]
+            DatabasePool::Postgres(_) => unreachable!(),
+        };
+        let tasks = SqliteTaskRepo::new(pool)
+            .list_all(&run.workflow_id)
+            .await
+            .unwrap();
+        let source = &tasks[0];
+        let last_attempt = if exhausted { MAX_ATTEMPTS } else { 2 };
+        assert_eq!(
+            attempts.try_iter().collect::<Vec<_>>(),
+            (1..=last_attempt).collect::<Vec<_>>()
+        );
+        assert_eq!(source.attempt, last_attempt);
+        if exhausted {
+            let error = NodeError::retryable(format!("attempt {MAX_ATTEMPTS}"));
+            assert_eq!(
+                events,
+                [
+                    ("handler".to_owned(), 1, Ok(json!(failures + 1))),
+                    ("source".to_owned(), MAX_ATTEMPTS, Err(error.clone())),
+                ]
+            );
+            assert_eq!(source.status, TaskStatus::Superseded);
+            assert_eq!(source.error, Some(error.to_string()));
+            assert_eq!(tasks.len(), 2);
+            let handler = &tasks[1];
+            assert_eq!(handler.name, "handler");
+            assert_eq!(handler.parent_task_ids, [source.task_id]);
+            assert_eq!(handler.status, TaskStatus::Succeeded);
+        } else {
+            assert_eq!(events, [("source".to_owned(), 2, Ok(json!(2)))]);
+            assert_eq!(tasks.len(), 1);
+            assert_eq!(source.status, TaskStatus::Succeeded);
+            assert_eq!(source.output, Some(json!(2)));
+            assert_eq!(source.error, None);
+        }
     }
 }
 
@@ -105,54 +206,27 @@ async fn dsl_workflow_persists_fanout_join_and_final_output() {
     }
     .unwrap();
 
-    let graph = Arc::new(graph);
     let repo = SqliteTaskRepo::new(pool);
-    let root = repo
-        .seed_task(
-            graph.as_ref(),
-            &TaskSeed::new("dsl-workflow", "start", json!(0)),
-        )
-        .await
-        .unwrap();
-    let other_root = repo
-        .seed_task(
-            graph.as_ref(),
-            &TaskSeed::new("dsl-workflow", "start", json!(100)),
-        )
-        .await
-        .unwrap();
-    assert_eq!(root.run_id, root.task_id);
-    assert!(root.parent_task_ids.is_empty());
-    assert_eq!(other_root.run_id, other_root.task_id);
-    assert_ne!(root.run_id, other_root.run_id);
-    let (_shutdown, shutdown_rx) = watch::channel(false);
-    let scheduler = Scheduler::new(
-        graph,
-        Arc::new(repo.clone()),
-        3,
-        Arc::new(Notify::new()),
-        shutdown_rx,
-    );
+    let engine = Engine::from_database(database.clone());
+    let workflow = engine.make(graph);
+    let root = workflow.submit("start", 0).await.unwrap();
+    let other_root = workflow.submit("start", 100).await.unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
-        tokio::select! {
-            _ = scheduler.run() => panic!("scheduler must run until cancelled"),
-            _ = async {
-                loop {
-                    let tasks = repo.list_all("dsl-workflow").await.unwrap();
-                    if tasks.len() == 12
-                        && tasks
-                            .iter()
-                            .all(|task| task.status == TaskStatus::Succeeded)
-                    {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(2)).await;
-                }
-            } => {}
+        loop {
+            let tasks = repo.list_all(&root.workflow_id).await.unwrap();
+            if tasks.len() == 12
+                && tasks
+                    .iter()
+                    .all(|task| task.status == TaskStatus::Succeeded)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
         }
     })
     .await
     .expect("both runs finish before cancelling the scheduler");
+    workflow.shutdown().await;
 
     let all_tasks = repo.list_all(&root.workflow_id).await.unwrap();
     let tasks: Vec<_> = all_tasks
@@ -178,13 +252,13 @@ async fn dsl_workflow_persists_fanout_join_and_final_output() {
     for (worker, input, output) in [(workers[0], 1, 2), (workers[1], 11, 12)] {
         assert_eq!(worker.input, json!(input));
         assert_eq!(worker.output, Some(json!(output)));
-        assert_eq!(worker.parent_task_ids, [root.task_id]);
+        assert_eq!(worker.parent_task_ids, [tasks[0].task_id]);
     }
 
     let summary = tasks.iter().find(|task| task.name == "summary").unwrap();
     assert_eq!(summary.input, json!(1));
     assert_eq!(summary.output, Some(json!(2)));
-    assert_eq!(summary.parent_task_ids, [root.task_id]);
+    assert_eq!(summary.parent_task_ids, [tasks[0].task_id]);
 
     assert_eq!(
         tasks.iter().filter(|task| task.name == "collect").count(),
@@ -282,7 +356,7 @@ async fn nested_fanout_preserves_each_parent_and_single_input_successor() {
             _ = scheduler.run() => panic!("scheduler must run until cancelled"),
             _ = async {
                 for _ in 0..11 {
-                    completions.recv().await.expect("every task completes");
+                    completions.recv().await.expect("every task completes").1.unwrap();
                 }
             } => {}
         }

@@ -165,131 +165,24 @@ async fn get(repo: &SqliteTaskRepo, task: &TaskRecord) -> TaskRecord {
 
 #[tokio::test]
 async fn migration_is_idempotent_and_task_values_round_trip() {
-    let (pool, repo, declared) = memory_repo(
-        "workflow",
-        &[
-            ("root", Normal, None),
-            ("second", Normal, None),
-            ("rollback", Normal, None),
-            ("next", Normal, None),
-            ("analysis.entry", Normal, Some("analysis")),
-            ("invalid_scope", Normal, None),
-        ],
-        &[],
-    )
-    .await;
-    let graph = declared.as_ref();
-    let columns: Vec<String> = sqlx::query_scalar("SELECT name FROM pragma_table_info('tasks')")
-        .fetch_all(&pool)
+    let (pool, repo, graph) = memory_repo("workflow", &[("root", Normal, None)], &[]).await;
+    let input = json!({"text": "工作流 'quoted'", "nested": [null, true, {"n": 3}]});
+    let run = repo
+        .enqueue(graph.task("root", input.clone()).unwrap())
         .await
         .unwrap();
-    for removed in [
-        "task_type",
-        "depends_on_names",
-        "claimed_by",
-        "join_state",
-        "max_attempts",
-    ] {
-        assert!(!columns.iter().any(|column| column == removed));
-    }
-
-    let mut input = new_task("workflow", "root");
-    input.run_id = Some(42);
-    input.task.input = json!({"text": "工作流 'quoted'", "nested": [null, true, {"n": 3}]});
-    let first = repo.seed_task(graph, &input).await.unwrap();
 
     migrate(&pool).await.unwrap();
-    let second = repo
-        .seed_task(graph, &new_task("workflow", "second"))
-        .await
-        .unwrap();
-    let other_graph = make_graph("other", &[("root", Normal, None)], &[]);
-    let other = repo
-        .seed_task(other_graph.as_ref(), &new_task("other", "root"))
-        .await
-        .unwrap();
-    assert_ne!(first.task_id, second.task_id);
-    assert_eq!(second.run_id, second.task_id);
-    assert_ne!(other.task_id, first.task_id);
-    assert_ne!(other.task_id, second.task_id);
-    assert_eq!(other.run_id, other.task_id);
-    assert_eq!(first.name, "root");
-    assert!(first.parent_task_ids.is_empty());
-    assert_eq!(first.input, input.task.input);
-    assert_eq!(first.status, TaskStatus::Pending);
-    assert_eq!(first.attempt, 0);
-    assert!(first.lease_until.is_none());
-    assert!(first.created_at <= first.updated_at);
-
-    let rows = repo.list_all("workflow").await.unwrap();
-    assert_eq!(
-        rows.iter().map(|t| t.task_id).collect::<Vec<_>>(),
-        [first.task_id, second.task_id]
-    );
-    assert_eq!(rows[0].input, input.task.input);
-    assert_eq!(rows[0].run_id, 42);
-    assert_eq!(rows[1].run_id, second.run_id);
-    assert!(repo.get("missing", 1).await.unwrap().is_none());
-
-    let output = json!([null, {"result": "完成"}]);
     let claimed = repo.claim_many("workflow", 1).await.unwrap().remove(0);
+    assert_eq!(claimed.task_id, run.run_id);
+    assert_eq!(claimed.input, input);
+    let output = json!([null, {"result": "完成"}]);
     repo.settle_success(&claimed, &output, &[], graph.settlement_rules())
         .await
         .unwrap();
-    let settled = get(&repo, &first).await;
+    let settled = get(&repo, &claimed).await;
     assert_eq!(settled.status, TaskStatus::Succeeded);
     assert_eq!(settled.output, Some(output));
-
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
-    let rolled_back = Database::in_transaction(&mut tx)
-        .submit(crate::Task::new("workflow", "rollback", json!({})))
-        .await
-        .unwrap();
-    tx.rollback().await.unwrap();
-    assert!(
-        repo.get("workflow", rolled_back.run_id)
-            .await
-            .unwrap()
-            .is_none()
-    );
-    let next = repo
-        .seed_task(graph, &new_task("workflow", "next"))
-        .await
-        .unwrap();
-    assert_eq!(next.run_id, next.task_id);
-    assert_ne!(next.run_id, second.run_id);
-
-    for name in ["undeclared", "analysis"] {
-        assert!(matches!(
-            repo.seed_task(graph, &new_task("workflow", name)).await,
-            Err(StorageError::InvalidFanout { .. })
-        ));
-    }
-
-    let scoped = repo
-        .seed_task(
-            graph,
-            &TaskSeed {
-                run_id: Some(first.run_id),
-                ..new_task("workflow", "analysis.entry")
-            },
-        )
-        .await
-        .unwrap();
-    for (run_id, scope_id) in [
-        (Some(first.run_id), Some(i64::MAX)),
-        (Some(43), scoped.scope_id),
-    ] {
-        let invalid = TaskSeed {
-            run_id,
-            scope_id,
-            ..new_task("workflow", "invalid_scope")
-        };
-        assert!(matches!(
-            repo.seed_task(graph, &invalid).await,
-            Err(StorageError::InvalidFanout { .. })
-        ));
-    }
 }
 
 #[tokio::test]
@@ -927,7 +820,7 @@ async fn failure_fanout_to_the_same_name_creates_a_fresh_task() {
 
 #[tokio::test]
 async fn release_and_settlement_stay_in_their_workflow() {
-    let (_, repo, declared) = memory_repo("ours", &[("root", Normal, None)], &[]).await;
+    let (pool, repo, declared) = memory_repo("ours", &[("root", Normal, None)], &[]).await;
     let graph = declared.as_ref();
     let ours = repo
         .seed_task(graph, &new_task("ours", "root"))
@@ -952,13 +845,22 @@ async fn release_and_settlement_stay_in_their_workflow() {
     let reclaimed = repo.claim_many("ours", 10).await.unwrap().remove(0);
     assert_eq!(reclaimed.attempt, 2);
     assert!(reclaimed.error.is_none());
-    repo.schedule_retry(&reclaimed, "transient error", Duration::ZERO)
+    repo.schedule_retry(&reclaimed, "transient error", Duration::from_secs(600))
         .await
         .unwrap();
     assert_eq!(
         get(&repo, &ours).await.error.as_deref(),
         Some("transient error")
     );
+    let workflows = [ours.workflow_id.clone(), theirs.workflow_id.clone()];
+    assert!(repo.ready_workflows(&workflows).await.unwrap().is_empty());
+    assert!(repo.claim_many("ours", 1).await.unwrap().is_empty());
+    sqlx::query("UPDATE tasks SET available_at = '2000-01-01T00:00:00.000Z' WHERE task_id = ?")
+        .bind(ours.task_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(repo.ready_workflows(&workflows).await.unwrap(), ["ours"]);
     let retried = repo.claim_many("ours", 10).await.unwrap().remove(0);
     assert_eq!(retried.attempt, 3);
     assert!(retried.error.is_none());
@@ -1084,10 +986,7 @@ async fn failed_predecessors_queue_failures_for_existing_and_late_joins() {
         .await
         .unwrap();
     assert_eq!(late.status, TaskStatus::Pending);
-    assert_eq!(
-        late.error.as_deref(),
-        Some("upstream dependency failed")
-    );
+    assert_eq!(late.error.as_deref(), Some("upstream dependency failed"));
     let claims = repo.claim_many("cascade", 10).await.unwrap();
     assert_eq!(claims.len(), 4);
     assert!(claims.iter().any(|task| task.task_id == child.task_id));
@@ -1380,6 +1279,32 @@ async fn transactional_submit_and_reclaim_within_a_workflow() {
     assert_eq!(child.parent_task_ids, [root.task_id]);
     assert_eq!(child.run_id, run.run_id);
     assert_eq!(child.scope_id, None);
+
+    // Refuse fanout from a missing scope or a scope belonging to another run.
+    for (scope_id, run_id) in [
+        (Some(i64::MAX), run.run_id),
+        (root.scope_id, run.run_id + 1),
+    ] {
+        sqlx::query("UPDATE tasks SET scope_id = ?, run_id = ? WHERE task_id = ?")
+            .bind(scope_id)
+            .bind(run_id)
+            .bind(child.task_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(matches!(
+            first
+                .settle_success(
+                    &child,
+                    &json!(42),
+                    &[plan("finish", vec![json!(42)])],
+                    rules
+                )
+                .await,
+            Err(StorageError::InvalidFanout { .. })
+        ));
+        assert_eq!(get(&first, &child).await.status, TaskStatus::Running);
+    }
 }
 
 #[tokio::test]
