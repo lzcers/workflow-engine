@@ -11,7 +11,7 @@ use tokio::{
 use crate::error::EngineError;
 use crate::graph::{ErasedGraph, Graph};
 use crate::node::{NodeContext, Trigger};
-use crate::scheduler::{DEFAULT_MAX_CONCURRENCY, HubRegistration, Scheduler, WakeHub};
+use crate::scheduler::{HubRegistration, Scheduler, WakeHub};
 pub use crate::task::RunHandle;
 use crate::task::{Task, TaskStore};
 
@@ -27,7 +27,7 @@ pub struct WorkerOptions {
 impl Default for WorkerOptions {
     fn default() -> Self {
         Self {
-            max_concurrency: DEFAULT_MAX_CONCURRENCY,
+            max_concurrency: 8,
             poll_interval: Duration::from_secs(1),
         }
     }
@@ -71,15 +71,14 @@ impl Workflow {
             wake.clone(),
             options.poll_interval,
         );
-        let scheduler = Scheduler::new(graph.clone(), store.clone(), options.poll_interval)
-            .with_max_concurrency(options.max_concurrency)
-            .with_wake(wake.clone())
-            .with_shared_poller()
-            .with_shutdown(shutdown_rx);
-
-        let worker = tokio::spawn(async move {
-            scheduler.run().await;
-        });
+        let scheduler = Scheduler::new(
+            graph.clone(),
+            store.clone(),
+            options.max_concurrency,
+            wake.clone(),
+            shutdown_rx,
+        );
+        let worker = tokio::spawn(scheduler.run());
 
         Self {
             graph,
@@ -94,7 +93,6 @@ impl Workflow {
     /// 停止认领新任务，等待当前在途任务与提交后回调全部完成后退出后台调度器。
     pub async fn shutdown(mut self) {
         let _ = self.shutdown.send(true);
-        self.wake.notify_one();
         self._registration.take();
         if let Some(worker) = self.worker.take() {
             let _ = worker.await;

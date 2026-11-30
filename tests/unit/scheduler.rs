@@ -14,7 +14,7 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 use sqlx::{SqlitePool, sqlite::SqlitePoolOptions};
 use tokio::{
-    sync::{Notify, mpsc},
+    sync::{Notify, mpsc, watch},
     task::{JoinHandle, JoinSet},
     time::{Instant, advance, sleep, timeout},
 };
@@ -179,8 +179,14 @@ async fn lost_full_slot_recovers_through_failure_edge_without_executing_again() 
     )
     .await;
     let store = Arc::new(repo.clone());
-    let scheduler = Scheduler::new(graph.clone(), store.clone(), Duration::from_millis(2))
-        .with_max_concurrency(1);
+    let (_shutdown, shutdown_rx) = watch::channel(false);
+    let mut scheduler = Scheduler::new(
+        graph.clone(),
+        store.clone(),
+        1,
+        Arc::new(Notify::new()),
+        shutdown_rx,
+    );
     let mut in_flight = JoinSet::new();
     let mut callbacks = JoinSet::new();
     in_flight.spawn(run_task(

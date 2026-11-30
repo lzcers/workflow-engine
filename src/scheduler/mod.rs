@@ -7,13 +7,13 @@
 mod runner;
 mod wake_hub;
 
-use std::{panic::AssertUnwindSafe, sync::Arc, time::Duration};
+use std::{panic::AssertUnwindSafe, sync::Arc};
 
 use futures::FutureExt;
 use tokio::{
     sync::{Notify, watch},
     task::JoinSet,
-    time::{Instant, sleep},
+    time::Instant,
 };
 use tracing::{error, info};
 
@@ -26,8 +26,6 @@ use crate::{
     task::{TaskRecord, TaskStore, store::LEASE_DURATION},
 };
 
-pub(crate) const DEFAULT_MAX_CONCURRENCY: usize = 8;
-
 /// 当前图的调度器，负责认领、并发执行、退避重试、结算与独立回调排空。
 pub(crate) struct Scheduler<Ctx, Store>
 where
@@ -36,11 +34,9 @@ where
 {
     store: Arc<Store>,
     graph: Arc<Graph<Ctx>>,
-    poll: Duration,
-    shared_poller: bool,
     max_concurrency: usize,
     wake: Arc<Notify>,
-    shutdown: Option<watch::Receiver<bool>>,
+    shutdown: watch::Receiver<bool>,
 }
 
 impl<Ctx, Store> Scheduler<Ctx, Store>
@@ -48,41 +44,24 @@ where
     Ctx: NodeContext + Sync + 'static,
     Store: TaskStore + ?Sized + 'static,
 {
-    pub(crate) fn new(graph: Arc<Graph<Ctx>>, store: Arc<Store>, poll: Duration) -> Self {
+    pub(crate) fn new(
+        graph: Arc<Graph<Ctx>>,
+        store: Arc<Store>,
+        max_concurrency: usize,
+        wake: Arc<Notify>,
+        shutdown: watch::Receiver<bool>,
+    ) -> Self {
         Self {
             store,
             graph,
-            poll,
-            shared_poller: false,
-            max_concurrency: DEFAULT_MAX_CONCURRENCY,
-            wake: Arc::new(Notify::new()),
-            shutdown: None,
+            max_concurrency: max_concurrency.max(1),
+            wake,
+            shutdown,
         }
     }
 
-    pub(crate) fn with_max_concurrency(mut self, n: usize) -> Self {
-        self.max_concurrency = n.max(1);
-        self
-    }
-
-    pub(crate) fn with_wake(mut self, wake: Arc<Notify>) -> Self {
-        self.wake = wake;
-        self
-    }
-
-    /// 启用引擎共享轮询器模式：不再单独起本地定时轮询，统一由 `WakeHub` / `LISTEN/NOTIFY` 唤醒。
-    pub(crate) fn with_shared_poller(mut self) -> Self {
-        self.shared_poller = true;
-        self
-    }
-
-    pub(crate) fn with_shutdown(mut self, shutdown: watch::Receiver<bool>) -> Self {
-        self.shutdown = Some(shutdown);
-        self
-    }
-
     /// 持续驱动当前图，直到收到停机信号且在途任务与回调全部退出，或此 future 被取消。
-    pub(crate) async fn run(&self) {
+    pub(crate) async fn run(mut self) {
         let mut in_flight: JoinSet<Option<(TaskRecord, ExecutionOutcome<Ctx>)>> = JoinSet::new();
         let mut callbacks: JoinSet<()> = JoinSet::new();
         let outcome = AssertUnwindSafe(self.run_loop(&mut in_flight, &mut callbacks))
@@ -96,11 +75,10 @@ where
     }
 
     async fn run_loop(
-        &self,
+        &mut self,
         in_flight: &mut JoinSet<Option<(TaskRecord, ExecutionOutcome<Ctx>)>>,
         callbacks: &mut JoinSet<()>,
     ) {
-        let mut shutdown = self.shutdown.clone();
         loop {
             while let Some(result) = in_flight.try_join_next() {
                 self.handle_task_completion(result, callbacks);
@@ -111,7 +89,7 @@ where
                 }
             }
 
-            if is_shutting_down(&shutdown) {
+            if *self.shutdown.borrow() || self.shutdown.has_changed().is_err() {
                 while let Some(result) = in_flight.join_next().await {
                     self.handle_task_completion(result, callbacks);
                 }
@@ -134,7 +112,7 @@ where
             let available = self.max_concurrency - in_flight.len();
             tokio::select! {
                 biased;
-                _ = wait_shutdown(&mut shutdown), if shutdown.is_some() => {}
+                _ = self.shutdown.changed() => {}
                 result = in_flight.join_next(), if !in_flight.is_empty() => {
                     if let Some(result) = result {
                         self.handle_task_completion(result, callbacks);
@@ -146,7 +124,6 @@ where
                     }
                 }
                 _ = self.wake.notified(), if available > 0 => {}
-                _ = sleep(self.poll), if available > 0 && !self.shared_poller => {}
             }
         }
     }
@@ -220,24 +197,6 @@ where
             Err(e) => {
                 error!(error = %e, "settle task join failed");
             }
-        }
-    }
-}
-
-fn is_shutting_down(shutdown: &Option<watch::Receiver<bool>>) -> bool {
-    shutdown
-        .as_ref()
-        .is_some_and(|rx| *rx.borrow() || rx.has_changed().is_err())
-}
-
-async fn wait_shutdown(shutdown: &mut Option<watch::Receiver<bool>>) {
-    let Some(rx) = shutdown.as_mut() else {
-        std::future::pending::<()>().await;
-        return;
-    };
-    while !*rx.borrow() {
-        if rx.changed().await.is_err() {
-            return;
         }
     }
 }

@@ -5,7 +5,7 @@ use std::{sync::Arc, time::Duration};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::sqlite::SqlitePoolOptions;
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, mpsc, watch};
 
 use crate::backend::task_fixture::TaskSeed;
 use crate::{
@@ -125,12 +125,14 @@ async fn dsl_workflow_persists_fanout_join_and_final_output() {
     assert!(root.parent_task_ids.is_empty());
     assert_eq!(other_root.run_id, other_root.task_id);
     assert_ne!(root.run_id, other_root.run_id);
+    let (_shutdown, shutdown_rx) = watch::channel(false);
     let scheduler = Scheduler::new(
-        graph.clone(),
+        graph,
         Arc::new(repo.clone()),
-        Duration::from_millis(2),
-    )
-    .with_max_concurrency(3);
+        3,
+        Arc::new(Notify::new()),
+        shutdown_rx,
+    );
     tokio::time::timeout(Duration::from_secs(5), async {
         tokio::select! {
             _ = scheduler.run() => panic!("scheduler must run until cancelled"),
@@ -223,7 +225,7 @@ async fn dsl_workflow_persists_fanout_join_and_final_output() {
         .unwrap();
     assert_eq!(other_total.output, Some(json!(316)));
     assert!(
-        repo.claim_many(graph.workflow_id(), 1)
+        repo.claim_many(&root.workflow_id, 1)
             .await
             .unwrap()
             .is_empty()
@@ -267,12 +269,14 @@ async fn nested_fanout_preserves_each_parent_and_single_input_successor() {
         )
         .await
         .unwrap();
+    let (_shutdown, shutdown_rx) = watch::channel(false);
     let scheduler = Scheduler::new(
-        graph.clone(),
+        graph,
         Arc::new(repo.clone()),
-        Duration::from_millis(2),
-    )
-    .with_max_concurrency(3);
+        3,
+        Arc::new(Notify::new()),
+        shutdown_rx,
+    );
     tokio::time::timeout(Duration::from_secs(5), async {
         tokio::select! {
             _ = scheduler.run() => panic!("scheduler must run until cancelled"),
@@ -419,12 +423,14 @@ async fn scopes_isolate_shared_join_and_reports_after_out_of_order_sources() {
             )
             .await
             .unwrap();
+        let (_shutdown, shutdown_rx) = watch::channel(false);
         let scheduler = Scheduler::new(
-            graph.clone(),
+            graph,
             Arc::new(repo.clone()),
-            Duration::from_millis(2),
-        )
-        .with_max_concurrency(8);
+            8,
+            Arc::new(Notify::new()),
+            shutdown_rx,
+        );
 
         tokio::time::timeout(Duration::from_secs(5), async {
             tokio::select! {
@@ -567,12 +573,14 @@ async fn shared_join_selects_its_external_entry_and_isolates_source_failure() {
             )
             .await
             .unwrap();
+        let (_shutdown, shutdown_rx) = watch::channel(false);
         let scheduler = Scheduler::new(
-            graph.clone(),
+            graph,
             Arc::new(repo.clone()),
-            Duration::from_millis(2),
-        )
-        .with_max_concurrency(8);
+            8,
+            Arc::new(Notify::new()),
+            shutdown_rx,
+        );
 
         tokio::time::timeout(Duration::from_secs(5), async {
             tokio::select! {
@@ -683,22 +691,21 @@ async fn scheduler_wakes_for_new_work_without_redundant_empty_claim() {
     let repo = SqliteTaskRepo::new(db.clone());
     repo.seed_task(graph.as_ref(), &task).await.unwrap();
     let wake = Arc::new(Notify::new());
+    let (shutdown, shutdown_rx) = watch::channel(false);
     let scheduler = Scheduler::new(
         graph.clone(),
         Arc::new(repo.clone()),
-        Duration::from_secs(60),
-    )
-    .with_max_concurrency(2)
-    .with_wake(wake.clone());
+        2,
+        wake.clone(),
+        shutdown_rx,
+    );
 
     let connection = db.acquire().await.unwrap();
     while released_rx.try_recv().is_ok() {}
     drop(connection);
     released_rx.recv().await.unwrap();
 
-    let worker = tokio::spawn(async move {
-        scheduler.run().await;
-    });
+    let worker = tokio::spawn(scheduler.run());
     tokio::time::timeout(Duration::from_secs(5), async {
         slow_started.notified().await;
         // 认领数量 1 < 可用槽 2 时直接进入等待，不再多发一次多余空认领。
@@ -733,12 +740,12 @@ async fn scheduler_wakes_for_new_work_without_redundant_empty_claim() {
         }
     })
     .await;
-    worker.abort();
-    assert!(worker.await.unwrap_err().is_cancelled());
-    assert!(
-        started.is_ok(),
-        "new work must start before the 60-second poll"
-    );
-    settled.expect("both nodes settle before cancelling the scheduler");
+    shutdown.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), worker)
+        .await
+        .expect("shutdown wakes the idle scheduler")
+        .unwrap();
+    started.expect("notifying the scheduler starts the new task");
+    settled.expect("both nodes settle before shutdown");
     db.close().await;
 }

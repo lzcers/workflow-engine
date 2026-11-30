@@ -114,6 +114,37 @@ impl<Src> EdgeMeta<Src> {
 // 强类型边端点
 // ============================================================================
 
+/// 可复用于多条边的源节点。
+#[derive(Clone)]
+pub struct EdgeFrom<Src> {
+    src: Src,
+}
+
+impl Edge {
+    /// 从注册节点返回的 [`NodeKey`] 构造成功边或失败边。
+    pub fn from<Ctx, Src: Node<Ctx>>(src: &NodeKey<Ctx, Src>) -> EdgeFrom<NodeKey<Ctx, Src>> {
+        EdgeFrom { src: src.clone() }
+    }
+}
+
+impl<Ctx, Src: Node<Ctx>> EdgeFrom<NodeKey<Ctx, Src>> {
+    /// 构造指向节点或 JOIN 槽位的成功边，源载荷为 `Src::Out`。
+    pub fn success_to<Input: Serialize + 'static>(
+        &self,
+        target: impl Into<EdgeTarget<Ctx, Input>>,
+    ) -> EdgeBuilder<Src::Out, Input> {
+        EdgeBuilder::new(EdgeMeta::success(self.src.arc_name(), target.into()))
+    }
+
+    /// 构造指向节点或 JOIN 槽位的失败边，源载荷为 [`Failed<Src::In>`]。
+    pub fn error_to<Input: Serialize + 'static>(
+        &self,
+        target: impl Into<EdgeTarget<Ctx, Input>>,
+    ) -> EdgeBuilder<Failed<Src::In>, Input> {
+        EdgeBuilder::new(EdgeMeta::failure(self.src.arc_name(), target.into()))
+    }
+}
+
 /// 边的目标参数。普通目标传 `&NodeKey`，JOIN 目标传 `(&NodeKey, JoinSlot)`。
 pub struct EdgeTarget<Ctx, Input> {
     dst: Arc<str>,
@@ -164,37 +195,6 @@ where
 {
     fn from((dst, slot): (&NodeKey<Ctx, Dst>, JoinSlot<Dst::In, Option<Item>, true>)) -> Self {
         Self::for_slot(dst, slot)
-    }
-}
-
-/// 可复用于多条边的源节点。
-#[derive(Clone)]
-pub struct EdgeFrom<Src> {
-    src: Src,
-}
-
-impl Edge {
-    /// 从注册节点返回的 [`NodeKey`] 构造成功边或失败边。
-    pub fn from<Ctx, Src: Node<Ctx>>(src: &NodeKey<Ctx, Src>) -> EdgeFrom<NodeKey<Ctx, Src>> {
-        EdgeFrom { src: src.clone() }
-    }
-}
-
-impl<Ctx, Src: Node<Ctx>> EdgeFrom<NodeKey<Ctx, Src>> {
-    /// 构造指向节点或 JOIN 槽位的成功边，源载荷为 `Src::Out`。
-    pub fn success_to<Input: Serialize + 'static>(
-        &self,
-        target: impl Into<EdgeTarget<Ctx, Input>>,
-    ) -> EdgeBuilder<Src::Out, Input> {
-        EdgeBuilder::new(EdgeMeta::success(self.src.arc_name(), target.into()))
-    }
-
-    /// 构造指向节点或 JOIN 槽位的失败边，源载荷为 [`Failed<Src::In>`]。
-    pub fn error_to<Input: Serialize + 'static>(
-        &self,
-        target: impl Into<EdgeTarget<Ctx, Input>>,
-    ) -> EdgeBuilder<Failed<Src::In>, Input> {
-        EdgeBuilder::new(EdgeMeta::failure(self.src.arc_name(), target.into()))
     }
 }
 
