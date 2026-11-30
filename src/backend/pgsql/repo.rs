@@ -82,7 +82,7 @@ async fn settle_in_tx<'a>(
         WHERE workflow_id = $1 AND task_id = $2
           AND attempt = $3
           AND status = 'running' AND lease_until > clock_timestamp()
-          AND ($4 IN ('failed', 'superseded') OR attempt <= $7)
+          AND ($4 IN ('failed', 'superseded') OR (error IS NULL AND attempt <= $7))
         RETURNING run_id, scope_id
         "#,
     )
@@ -254,7 +254,8 @@ impl TaskStore for PgTaskRepo {
             SET status = 'running',
                 error = CASE WHEN attempt >= $6 THEN
                     COALESCE(error, CASE WHEN lease_until IS NOT NULL THEN $4 ELSE $5 END)
-                    ELSE NULL END,
+                    WHEN status = 'pending' AND attempt > 0 THEN NULL
+                    ELSE error END,
                 available_at = NULL,
                 lease_until = clock_timestamp() + make_interval(secs => $2),
                 attempt = attempt + 1,
@@ -352,7 +353,7 @@ impl TaskStore for PgTaskRepo {
                 updated_at = clock_timestamp()
             WHERE workflow_id = $1 AND task_id = $2
               AND attempt = $3
-              AND status = 'running' AND attempt < $6
+              AND status = 'running' AND error IS NULL AND attempt < $6
               AND lease_until > clock_timestamp()
             "#,
         )
@@ -382,8 +383,9 @@ impl TaskStore for PgTaskRepo {
         let result = sqlx::query(
             r#"
             UPDATE tasks
-            SET lease_until = NULL,
-                error = COALESCE($4, error),
+            SET status = CASE WHEN error IS NULL THEN 'pending' ELSE 'running' END,
+                lease_until = NULL,
+                error = COALESCE(error, $4),
                 available_at = CASE
                     WHEN $5::double precision IS NOT NULL AND attempt < $6
                     THEN clock_timestamp() + make_interval(secs => $5)

@@ -1,7 +1,7 @@
 //! 单任务执行生命周期：租约续期防护、节点执行、后继规划、原子结算与回调分发。
 
 use std::{
-    panic::AssertUnwindSafe,
+    panic::{AssertUnwindSafe, catch_unwind},
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -88,38 +88,45 @@ where
         return None;
     }
     let work = async {
-        let outcome = execute_and_plan(graph.as_ref(), &task).await;
-        settle(store.as_ref(), graph.as_ref(), &task, &outcome).await?;
-        Ok::<_, StorageError>(outcome)
-    };
-    let lifecycle = async {
-        let release_reason = match AssertUnwindSafe(work).catch_unwind().await {
-            Ok(Ok(outcome)) => return Some(outcome),
-            Ok(Err(error)) => {
-                error!(error = %error, "settle transaction failed; releasing claim");
-                format!("settle failed: {error}")
-            }
-            Err(panic) => {
-                let detail = panic_detail(&panic).to_owned();
-                error!(panic = %detail, "task panicked; releasing claim");
-                format!("task panicked: {detail}")
-            }
+        let lease = maintain_claim(store.as_ref(), &task, lease_deadline);
+        tokio::pin!(lease);
+        let outcome = tokio::select! {
+            biased;
+            _ = &mut lease => return Ok(None),
+            outcome = execute_and_plan(graph.as_ref(), &task) => outcome,
         };
-        // 释放认领时保留真实错误原因，未耗尽预算时附带短退避防热自旋。
-        if let Err(error) = store
-            .release_claim(&task, Some(&release_reason), Some(RELEASE_BACKOFF))
-            .await
         {
-            warn!(error = %error, "could not release task claim");
+            // 续租可能被结算事务自己的行锁阻塞。由事务内的认领校验决定能否提交。
+            let settlement = settle(store.as_ref(), graph.as_ref(), &task, &outcome);
+            tokio::pin!(settlement);
+            tokio::select! {
+                biased;
+                result = &mut settlement => result,
+                _ = &mut lease => settlement.await,
+            }
+        }?;
+        Ok::<_, StorageError>(Some(outcome))
+    };
+    let release_reason = match AssertUnwindSafe(work).catch_unwind().await {
+        Ok(Ok(outcome)) => return outcome.map(|outcome| (task, outcome)),
+        Ok(Err(StorageError::ClaimLost { .. })) => return None,
+        Ok(Err(error)) => {
+            error!(error = %error, "settle transaction failed; releasing claim");
+            format!("settle failed: {error}")
         }
-        None
+        Err(panic) => {
+            let detail = panic_detail(&panic);
+            error!(panic = %detail, "task panicked; releasing claim");
+            format!("task panicked: {detail}")
+        }
     };
-    let outcome = tokio::select! {
-        biased;
-        _ = maintain_claim(store.as_ref(), &task, lease_deadline) => None,
-        outcome = lifecycle => outcome,
-    };
-    outcome.map(|outcome| (task, outcome))
+    if let Err(error) = store
+        .release_claim(&task, Some(&release_reason), Some(RELEASE_BACKOFF))
+        .await
+    {
+        warn!(error = %error, "could not release task claim");
+    }
+    None
 }
 
 pub(super) fn panic_detail(panic: &Box<dyn std::any::Any + Send>) -> &str {
@@ -146,7 +153,7 @@ async fn maintain_claim<S: TaskStore + ?Sized>(
         tokio::select! {
             biased;
             _ = sleep_until(deadline) => {
-                warn!("claim lease elapsed; stopping local work");
+                warn!("last confirmed claim lease elapsed");
                 return;
             }
             (requested_at, result) = renewal => {
@@ -156,7 +163,7 @@ async fn maintain_claim<S: TaskStore + ?Sized>(
                         renew_at = requested_at + LEASE_RENEW_INTERVAL;
                     }
                     Ok(None) => {
-                        warn!("claim no longer owned; stopping local work");
+                        warn!("claim no longer owned");
                         return;
                     }
                     Err(error) => {
@@ -169,19 +176,14 @@ async fn maintain_claim<S: TaskStore + ?Sized>(
     }
 }
 
-/// fork 独立上下文并规划结算；预算耗尽的认领只走最终失败流程，不再执行节点。
+/// 已携带错误的认领直接结算失败，其余任务在独立上下文中执行。
 async fn execute_and_plan<Ctx>(graph: &Graph<Ctx>, task: &TaskRecord) -> ExecutionOutcome<Ctx>
 where
     Ctx: NodeContext + Sync,
 {
     let name = task.name.as_str();
-    if task.attempt > MAX_ATTEMPTS {
-        let error = NodeError::permanent(
-            task.error
-                .as_deref()
-                .unwrap_or("task retry budget exhausted"),
-        );
-        return plan_failure(graph, task, None, error);
+    if let Some(reason) = &task.error {
+        return plan_failure(graph, task, None, NodeError::permanent(reason));
     }
     let mut context = graph.context().fork(task).await;
     context.on_start(task).await;
@@ -221,12 +223,29 @@ where
     Ctx: NodeContext + Sync,
 {
     warn!(error = %error, "task failed");
-    let successors = match graph.plan_failure(&task.name, &task.input, &error) {
-        Ok(successors) => successors,
-        Err(error) => {
-            warn!(error = %error, "plan failure successors failed");
-            Vec::new()
+    let planned = catch_unwind(AssertUnwindSafe(|| {
+        // JOIN 收集失败时，已收到的字段可能无法构成失败边要求的完整输入。
+        if task.error.is_some()
+            && graph.node_kind(&task.name) == Some(crate::node::NodeKind::Join)
+            && graph.validate_input(&task.name, &task.input).is_err()
+        {
+            return Ok(Vec::new());
         }
+        graph.plan_failure(&task.name, &task.input, &error)
+    }));
+    let (error, successors) = match planned {
+        Ok(Ok(successors)) => (error, successors),
+        Ok(Err(route_error)) => (
+            NodeError::permanent(format!("{error}; failure routing failed: {route_error}")),
+            Vec::new(),
+        ),
+        Err(panic) => (
+            NodeError::permanent(format!(
+                "{error}; failure routing panicked: {}",
+                panic_detail(&panic)
+            )),
+            Vec::new(),
+        ),
     };
     ExecutionOutcome::Failure {
         context,

@@ -11,7 +11,7 @@
 | `Engine` / `WakeHub` | 持有共享 `Database` 与 `TaskStore`、跨工作流共享的单轮询器（`ready_workflows` 一次部分索引查询覆盖全部工作流）与 PostgreSQL 共享 `PgListener` |
 | `Workflow` | 入口强类型预检提交（`submit` / `prepare_task`）与优雅停机 `shutdown` |
 | `Scheduler` | 空槽认领（`claimed == available` 才立即续查，消除轻载双倍认领）、租约续期、指数退避+抖动、结算提交与独立回调排空 |
-| `common::enqueue_fanouts_and_advance` | PG/SQLite 共用的事务编排：批量写入任务与作用域、累加器槽位合并、短路与单趟不动点 JOIN 推进 |
+| `common::enqueue_fanouts_and_advance` | 在同一事务中写入后继和作用域、合并 JOIN 槽位，并将就绪或收集失败的 JOIN 交给 worker |
 | `Graph` | 邻接索引 `O(出度)` 规划、零拷贝透传边、`NodeContext` 统一生命周期钩子 |
 
 ## 调度主循环
@@ -23,9 +23,9 @@
 
 ## 单任务生命周期（`run_task`）
 
-1. **租约护卫**：与 `maintain_claim` 并发 `select!`，每 `LEASE_DURATION / 3` 续租一次；续租返回 `None` 或超时立即取消本地未来。
+1. **租约护卫**。业务执行期间每 `LEASE_DURATION / 3` 续租一次，失权或超过最后确认的租期会取消本地执行。结算开始后继续尝试续租，并等待数据库事务返回。事务在锁内校验认领，已持锁的结算可以跨过本地租期完成提交。
 2. **执行与重试**：
-   - `attempt > MAX_ATTEMPTS`：不再执行业务节点，直接走失败后继规划与结算；
+   - JOIN 收集失败或重试预算耗尽时，认领返回的 `error` 携带失败原因，worker 直接规划失败后继并结算。普通任务还有重试预算时，重新认领会清除上次诊断并执行业务节点。
    - 可重试错误且 `attempt < MAX_ATTEMPTS`：按指数退避 + 抖动调用 `schedule_retry` 写入 `available_at`；
    - 成功或永久失败：规划后继并调用 `settle_success` / `settle_failure` 原子落库。
-3. **异常处理**：结算事务失败或节点 panic 时，在 `release_claim` 中写入真实诊断原因并附加短退避 `RELEASE_BACKOFF`。
+3. **异常处理**。失败路由发生 panic 时，将原始失败与路由异常一并记入任务并完成失败结算。业务执行 panic 或结算事务异常时，`release_claim` 保留诊断原因并在剩余预算内设置短退避。

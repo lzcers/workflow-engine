@@ -1,10 +1,10 @@
-//! 纯 Rust 的槽位驱动 JOIN 状态推进：单趟不动点 + 作用域缓存 + 多轮历史失败隔离。
+//! 纯 Rust 的槽位驱动 JOIN 状态推进：按作用域和任务依赖裁决就绪及收集失败。
 //!
 //! 裁决规则：
-//! 1. **实时失败传播**：本作用域（含后代）内**本轮**存在 `failed` 上游 → 立即级联失败；
+//! 1. 本轮作用域或其后代的上游任务已经失败时，由 worker 结算 JOIN 的收集失败。
 //! 2. **活跃上游等待**：等待实际匹配的活跃任务。只互相等待、没有其它阻塞者的一组 collecting JOIN 以循环等待失败；
 //! 3. **槽位终态验收**：所有上游终结后，逐个检查 `rule.required_slots` 是否均已收到贡献（存在于 `contributed_slots`）→
-//!    任一必填槽缺失则立即标 `failed`，全部满足则转 `pending` 并物化 `Append` 槽位。
+//!    必填槽缺失时交给 worker 路由失败，全部满足时交给 worker 执行节点。
 
 use std::{
     collections::{HashMap, HashSet},
@@ -23,6 +23,7 @@ const JOIN_WAIT_CYCLE_ERR: &str = "cyclic JOIN dependency";
 #[derive(Debug, Clone)]
 pub(crate) struct RunTask {
     pub task_id: i64,
+    pub parent_task_ids: Vec<i64>,
     pub name: String,
     pub status: TaskStatus,
     pub scope_id: Option<i64>,
@@ -61,7 +62,10 @@ impl<'a> RunIndex<'a> {
     fn build(tasks: &'a [RunTask], scopes: &[RunScope]) -> Self {
         let mut tasks_by_name: HashMap<&'a str, Vec<usize>> = HashMap::new();
         for (idx, task) in tasks.iter().enumerate() {
-            tasks_by_name.entry(task.name.as_str()).or_default().push(idx);
+            tasks_by_name
+                .entry(task.name.as_str())
+                .or_default()
+                .push(idx);
         }
 
         let mut children_by_parent: HashMap<Option<i64>, Vec<i64>> = HashMap::new();
@@ -98,34 +102,35 @@ impl<'a> RunIndex<'a> {
         self.local_scopes_cache.insert(root, visited);
     }
 
-    /// 计算多轮汇合的失败隔离截断 ID：若同作用域内已有更早进入终态的同名 JOIN，
-    /// 则忽略早于上一轮 JOIN 创建的历史 `failed` 上游，防止失败回边重跑时被历史失败毒化。
-    fn failure_cutoff(&self, join_task: &RunTask, tasks: &[RunTask], statuses: &[TaskStatus]) -> i64 {
-        let Some(indices) = self.tasks_by_name.get(join_task.name.as_str()) else {
-            return 0;
-        };
-        indices
+    /// 第一轮共享当前作用域的上游，后续轮次仅接受上一轮 JOIN 派生的任务。
+    fn round_members(&self, join: &RunTask, tasks: &[RunTask]) -> Option<HashSet<i64>> {
+        let previous = self.tasks_by_name[join.name.as_str()]
             .iter()
-            .filter_map(|&idx| {
-                let candidate = &tasks[idx];
-                (candidate.scope_id == join_task.scope_id
-                    && candidate.task_id < join_task.task_id
-                    && !statuses[idx].is_active())
-                .then_some(candidate.task_id)
-            })
-            .max()
-            .unwrap_or(0)
+            .map(|&idx| &tasks[idx])
+            .filter(|other| other.scope_id == join.scope_id && other.task_id < join.task_id)
+            .map(|other| other.task_id)
+            .max()?;
+        let mut children = HashMap::<i64, Vec<i64>>::new();
+        for task in tasks {
+            for parent in &task.parent_task_ids {
+                children.entry(*parent).or_default().push(task.task_id);
+            }
+        }
+        let mut members = HashSet::new();
+        let mut stack = vec![previous];
+        while let Some(parent) = stack.pop() {
+            if members.insert(parent)
+                && let Some(next) = children.get(&parent)
+            {
+                stack.extend(next);
+            }
+        }
+        Some(members)
     }
 
-    fn evaluate(
-        &mut self,
-        join_idx: usize,
-        rule: &JoinRule,
-        tasks: &[RunTask],
-        statuses: &[TaskStatus],
-    ) -> Verdict {
+    fn evaluate(&mut self, join_idx: usize, rule: &JoinRule, tasks: &[RunTask]) -> Verdict {
         let join_task = &tasks[join_idx];
-        let cutoff = self.failure_cutoff(join_task, tasks, statuses);
+        let members = self.round_members(join_task, tasks);
         self.ensure_local_scopes(join_task.scope_id);
         let local_scopes = &self.local_scopes_cache[&join_task.scope_id];
         let local_upstreams = rule
@@ -134,12 +139,17 @@ impl<'a> RunIndex<'a> {
             .filter_map(|name| self.tasks_by_name.get(name.as_str()))
             .flatten()
             .copied()
-            .filter(|&idx| idx != join_idx && local_scopes.contains(&tasks[idx].scope_id));
+            .filter(|&idx| local_scopes.contains(&tasks[idx].scope_id))
+            .filter(|&idx| {
+                members
+                    .as_ref()
+                    .is_none_or(|ids| ids.contains(&tasks[idx].task_id))
+            });
 
-        // 1) 本作用域内本轮上游失败则立即级联失败。
+        // 本轮上游的失败优先于其他上游的等待。
         if local_upstreams
             .clone()
-            .any(|idx| tasks[idx].task_id > cutoff && statuses[idx] == TaskStatus::Failed)
+            .any(|idx| tasks[idx].status == TaskStatus::Failed)
         {
             return Verdict::Failed(UPSTREAM_FAILED_ERR);
         }
@@ -147,7 +157,7 @@ impl<'a> RunIndex<'a> {
         // 2) 仍有可运行的上游时继续等待。否则记录具体阻塞 JOIN 的快照下标。
         let mut blockers = Vec::new();
         for idx in local_upstreams {
-            match statuses[idx] {
+            match tasks[idx].status {
                 TaskStatus::Pending | TaskStatus::Running => return Verdict::WaitingOnWork,
                 TaskStatus::Collecting => blockers.push(idx),
                 _ => {}
@@ -184,7 +194,7 @@ fn fail_closed_cycles(waits: &DiGraphMap<usize, ()>, failed: &mut Vec<(usize, &'
     }
 }
 
-/// 单趟不动点推进：失败级联到达不动点的最后一轮直接产出 `ready`，不再重复评估第二遍。
+/// 收集失败的 JOIN 由 worker 结算，依赖它的下游等到真实的 failed / superseded 终态。
 pub(crate) fn advance_joins(
     tasks: &[RunTask],
     scopes: &[RunScope],
@@ -194,44 +204,32 @@ pub(crate) fn advance_joins(
         return JoinTransitions::default();
     }
 
-    let mut statuses: Vec<TaskStatus> = tasks.iter().map(|t| t.status).collect();
     let mut transitions = JoinTransitions::default();
     let mut index = RunIndex::build(tasks, scopes);
-
-    loop {
-        let mut newly_failed = Vec::new();
-        let mut ready = Vec::new();
-        let mut waits = DiGraphMap::new();
-        for (idx, task) in tasks.iter().enumerate() {
-            if statuses[idx] != TaskStatus::Collecting {
-                continue;
-            }
-            let Some(rule) = rules.get(task.name.as_str()) else {
-                continue;
-            };
-            match index.evaluate(idx, rule, tasks, &statuses) {
-                Verdict::Failed(reason) => newly_failed.push((idx, reason)),
-                Verdict::Ready => ready.push(task.task_id),
-                Verdict::WaitingOnJoins(blockers) => {
-                    for blocker in blockers {
-                        waits.add_edge(idx, blocker, ());
-                    }
+    let mut waits = DiGraphMap::new();
+    let mut failed = Vec::new();
+    for (idx, task) in tasks.iter().enumerate() {
+        if task.status != TaskStatus::Collecting {
+            continue;
+        }
+        let Some(rule) = rules.get(task.name.as_str()) else {
+            continue;
+        };
+        match index.evaluate(idx, rule, tasks) {
+            Verdict::Failed(reason) => failed.push((idx, reason)),
+            Verdict::Ready => transitions.ready.push(task.task_id),
+            Verdict::WaitingOnJoins(blockers) => {
+                for blocker in blockers {
+                    waits.add_edge(idx, blocker, ());
                 }
-                Verdict::WaitingOnWork => {}
             }
-        }
-        if newly_failed.is_empty() && waits.edge_count() > 0 {
-            fail_closed_cycles(&waits, &mut newly_failed);
-        }
-        if newly_failed.is_empty() {
-            transitions.ready = ready;
-            break;
-        }
-        for (idx, reason) in newly_failed {
-            statuses[idx] = TaskStatus::Failed;
-            transitions.failed.push((tasks[idx].task_id, reason));
+            Verdict::WaitingOnWork => {}
         }
     }
-
+    fail_closed_cycles(&waits, &mut failed);
+    transitions.failed = failed
+        .into_iter()
+        .map(|(idx, reason)| (tasks[idx].task_id, reason))
+        .collect();
     transitions
 }

@@ -73,7 +73,7 @@ async fn settle_in_tx<'a>(
             updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
         WHERE workflow_id = ?1 AND task_id = ?2
           AND status = 'running' AND attempt = ?6
-          AND (?3 IN ('failed', 'superseded') OR attempt <= ?7)
+          AND (?3 IN ('failed', 'superseded') OR (error IS NULL AND attempt <= ?7))
           AND lease_until > strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
         RETURNING run_id, scope_id
         "#,
@@ -150,7 +150,8 @@ impl TaskStore for SqliteTaskRepo {
             SET status = 'running',
                 error = CASE WHEN attempt >= ?6 THEN COALESCE(error,
                     CASE WHEN lease_until IS NOT NULL THEN ?4 ELSE ?5 END)
-                    ELSE NULL END,
+                    WHEN status = 'pending' AND attempt > 0 THEN NULL
+                    ELSE error END,
                 available_at = NULL,
                 lease_until = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '+' || ?2 || ' seconds'),
                 attempt = attempt + 1,
@@ -242,7 +243,7 @@ impl TaskStore for SqliteTaskRepo {
                 updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
             WHERE workflow_id = ?1 AND task_id = ?2
               AND status = 'running' AND attempt = ?4
-              AND attempt < ?6
+              AND error IS NULL AND attempt < ?6
               AND lease_until > strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
             "#,
         )
@@ -271,8 +272,9 @@ impl TaskStore for SqliteTaskRepo {
         let result = sqlx::query(
             r#"
             UPDATE tasks
-            SET lease_until = NULL,
-                error = COALESCE(?4, error),
+            SET status = CASE WHEN error IS NULL THEN 'pending' ELSE 'running' END,
+                lease_until = NULL,
+                error = COALESCE(error, ?4),
                 available_at = CASE
                     WHEN ?5 IS NOT NULL AND attempt < ?6
                     THEN strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '+' || ?5 || ' seconds')

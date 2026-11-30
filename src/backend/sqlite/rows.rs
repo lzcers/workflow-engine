@@ -52,6 +52,8 @@ impl From<TaskRow> for TaskRecord {
 #[derive(FromRow)]
 pub(super) struct RunTaskRow {
     pub task_id: i64,
+    #[sqlx(json)]
+    pub parent_task_ids: Vec<i64>,
     pub name: String,
     #[sqlx(try_from = "String")]
     pub status: TaskStatus,
@@ -67,6 +69,7 @@ impl From<RunTaskRow> for RunTask {
         };
         Self {
             task_id: row.task_id,
+            parent_task_ids: row.parent_task_ids,
             name: row.name,
             status: row.status,
             scope_id: row.scope_id,

@@ -6,7 +6,7 @@ use serde_json::Value;
 
 use super::{rows::RunTaskRow, scope};
 use crate::{
-    backend::common::{BackendTx, NewTaskRow},
+    backend::common::{BackendTx, JoinRound, NewTaskRow},
     error::StorageError,
     task::{
         join::{RunScope, RunTask},
@@ -100,26 +100,60 @@ impl<'c> BackendTx for PgTx<'_, 'c> {
         Ok(())
     }
 
-    async fn find_collecting_join(
+    async fn recent_join_rounds(
         &mut self,
         workflow_id: &str,
         run_id: i64,
         scope_id: Option<i64>,
         name: &str,
-    ) -> Result<Option<(i64, Vec<i64>, Value)>, StorageError> {
-        let row = sqlx::query_as::<_, (i64, Vec<i64>, Value)>(
-            "SELECT task_id, parent_task_ids, input_json FROM tasks
-             WHERE workflow_id = $1 AND run_id = $2 AND status = 'collecting'
+    ) -> Result<Vec<JoinRound>, StorageError> {
+        let rows = sqlx::query_as::<_, (i64, Option<Vec<i64>>, Option<Value>)>(
+            "SELECT task_id,
+                    CASE WHEN status = 'collecting' THEN parent_task_ids END,
+                    CASE WHEN status = 'collecting' THEN input_json END
+             FROM tasks WHERE workflow_id = $1 AND run_id = $2
                AND scope_id IS NOT DISTINCT FROM $3 AND name = $4
-             ORDER BY task_id LIMIT 1 FOR UPDATE",
+             ORDER BY task_id DESC LIMIT 2",
         )
         .bind(workflow_id)
         .bind(run_id)
         .bind(scope_id)
         .bind(name)
-        .fetch_optional(&mut **self.0)
+        .fetch_all(&mut **self.0)
         .await?;
-        Ok(row)
+        Ok(rows
+            .into_iter()
+            .map(|(id, parents, input)| JoinRound {
+                id,
+                collecting: parents.zip(input),
+            })
+            .collect())
+    }
+
+    async fn has_task_ancestor(
+        &mut self,
+        workflow_id: &str,
+        run_id: i64,
+        task_id: i64,
+        ancestor: i64,
+    ) -> Result<bool, StorageError> {
+        let found = sqlx::query_scalar(
+            "WITH RECURSIVE ancestry(id) AS (
+                 SELECT $3::bigint UNION
+                 SELECT p.id FROM ancestry
+                 JOIN tasks t ON t.task_id = ancestry.id
+                 CROSS JOIN LATERAL unnest(t.parent_task_ids) p(id)
+                 WHERE t.workflow_id = $1 AND t.run_id = $2
+             )
+             SELECT EXISTS(SELECT 1 FROM ancestry WHERE id = $4)",
+        )
+        .bind(workflow_id)
+        .bind(run_id)
+        .bind(task_id)
+        .bind(ancestor)
+        .fetch_one(&mut **self.0)
+        .await?;
+        Ok(found)
     }
 
     async fn insert_collecting_join(
@@ -164,6 +198,15 @@ impl<'c> BackendTx for PgTx<'_, 'c> {
         Ok(())
     }
 
+    async fn fail_if_unhandled(&mut self, source: &FanoutSource<'_>) -> Result<(), StorageError> {
+        sqlx::query("UPDATE tasks SET status = 'failed' WHERE workflow_id = $1 AND task_id = $2 AND status = 'superseded'")
+            .bind(source.workflow_id)
+            .bind(source.task_id)
+            .execute(&mut **self.0)
+            .await?;
+        Ok(())
+    }
+
     async fn has_collecting_join(
         &mut self,
         workflow_id: &str,
@@ -189,7 +232,7 @@ impl<'c> BackendTx for PgTx<'_, 'c> {
     ) -> Result<(Vec<RunTask>, Vec<RunScope>), StorageError> {
         let tasks: Vec<RunTask> = sqlx::query_as::<_, RunTaskRow>(
             r#"
-            SELECT task_id, name, status, scope_id,
+            SELECT task_id, name, status, scope_id, parent_task_ids,
                    CASE WHEN status = 'collecting'
                         THEN ARRAY(SELECT jsonb_object_keys(input_json))
                         ELSE '{}'::text[]
@@ -216,7 +259,7 @@ impl<'c> BackendTx for PgTx<'_, 'c> {
         Ok((tasks, scopes))
     }
 
-    async fn fail_joins(
+    async fn queue_join_failures(
         &mut self,
         workflow_id: &str,
         failed: &[(i64, &'static str)],
@@ -228,7 +271,7 @@ impl<'c> BackendTx for PgTx<'_, 'c> {
         for (reason, ids) in by_reason {
             sqlx::query(
                 "UPDATE tasks
-                 SET status = 'failed', error = $3,
+                 SET status = 'pending', error = $3,
                      lease_until = NULL, updated_at = clock_timestamp()
                  WHERE workflow_id = $1 AND status = 'collecting' AND task_id = ANY($2)",
             )

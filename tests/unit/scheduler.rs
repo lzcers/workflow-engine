@@ -127,6 +127,75 @@ async fn set_deadline(
 }
 
 #[tokio::test]
+async fn exhausted_claim_settles_when_the_failure_route_panics() {
+    let pool = memory_pool().await;
+    let (events, mut receiver) = mpsc::unbounded_channel();
+    let builder = Graph::builder(
+        "panic-route",
+        "Failure routing",
+        Context {
+            task: None,
+            events,
+            pool: pool.clone(),
+        },
+    );
+    let (builder, source) = builder.node_key("source", PendingNode);
+    let (builder, recovery) = builder.node_key("recovery", SuccessNode);
+    let graph = Arc::new(
+        builder
+            .edge(
+                Edge::from(&source)
+                    .error_to(&recovery)
+                    .map(|_| -> i32 { panic!("broken recovery") })
+                    .direct(),
+            )
+            .build()
+            .unwrap(),
+    );
+    let repo = Arc::new(SqliteTaskRepo::new(pool.clone()));
+    let run = repo
+        .enqueue(graph.task("source", json!(1)).unwrap())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE tasks SET attempt = ?, error = 'original failure' WHERE task_id = ?")
+        .bind(MAX_ATTEMPTS)
+        .bind(run.run_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let task = repo
+        .claim_many(graph.workflow_id(), 1)
+        .await
+        .unwrap()
+        .remove(0);
+    let (task, outcome) = run_task(
+        graph.clone(),
+        repo.clone(),
+        task,
+        Instant::now() + LEASE_DURATION,
+    )
+    .await
+    .unwrap();
+    notify_outcome(&graph, &task, outcome).await;
+    let stored = repo
+        .get(graph.workflow_id(), task.task_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.status, TaskStatus::Failed);
+    let message = stored.error.unwrap();
+    assert!(message.contains("original failure") && message.contains("broken recovery"));
+    assert_eq!(receiver.recv().await.unwrap().0, "fork");
+    assert_eq!(receiver.recv().await.unwrap(), ("error", message));
+    assert!(
+        repo.claim_many(graph.workflow_id(), 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
 async fn lost_full_slot_recovers_through_failure_edge_without_executing_again() {
     let pool = memory_pool().await;
     let (events, mut receiver) = mpsc::unbounded_channel();
@@ -405,9 +474,24 @@ impl TaskStore for Store {
         Ok(())
     }
 
-    async fn ready_workflows(&self, _: &[String]) -> Result<Vec<String>, StorageError> {
-        Ok(Vec::new())
+    async fn ready_workflows(&self, workflow_ids: &[String]) -> Result<Vec<String>, StorageError> {
+        Ok(workflow_ids.to_vec())
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn registrations_do_not_postpone_an_existing_poll_deadline() {
+    let hub = super::WakeHub::new(Store::new([], Duration::ZERO), |_| None);
+    let wake = Arc::new(Notify::new());
+    let interval = Duration::from_secs(1);
+    let _active = hub.register("active".into(), wake.clone(), interval);
+    tokio::task::yield_now().await;
+    for _ in 0..6 {
+        advance(Duration::from_millis(200)).await;
+        let _temporary = hub.register("temporary".into(), Arc::new(Notify::new()), interval);
+        tokio::task::yield_now().await;
+    }
+    assert!(futures::FutureExt::now_or_never(wake.notified()).is_some());
 }
 
 #[derive(Default)]
@@ -631,6 +715,23 @@ async fn settlement_keeps_renewing_until_commit() {
     elapse(100).await;
     assert!(!handle.is_finished());
     assert_eq!(store.renewals.load(Ordering::SeqCst), 3);
+    elapse(100).await;
+    handle.await.unwrap();
+    assert!(store.committed.load(Ordering::SeqCst));
+    assert_eq!(probe.hooks.load(Ordering::SeqCst), 1);
+    assert_eq!(store.releases.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn settlement_commits_when_its_lock_blocks_renewal_past_the_deadline() {
+    let store = Store::new([Renewal::Hanging], Duration::from_secs(399));
+    let (handle, probe) = start_probe(store.clone(), 1, 0).await;
+    elapse(1).await;
+    assert_eq!(store.settlements.load(Ordering::SeqCst), 1);
+    elapse(99).await;
+    assert_eq!(store.renewals.load(Ordering::SeqCst), 1);
+    elapse(200).await;
+    assert!(!handle.is_finished());
     elapse(100).await;
     handle.await.unwrap();
     assert!(store.committed.load(Ordering::SeqCst));

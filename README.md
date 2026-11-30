@@ -33,9 +33,11 @@
 DSL 用 Rust 字段名接线，累加输入时使用 Serde 的反序列化字段名，支持 `rename` 和 `rename_all`。派生宏跳过不参与反序列化的字段，对缺少独立槽位键的 `flatten` 字段和 `transparent` 结构体给出编译错误。可通过 `#[join(crate = my_engine)]` 自定义重导出路径。
 
 JOIN 就绪按**槽位满足度**与**作用域内上游状态**裁决：
-1. 本作用域（含后代）内，本轮可向当前 JOIN 贡献的上游一旦失败，JOIN 随即失败。多轮汇合时，以上一轮终态 JOIN 的任务 ID 为界判定本轮失败。
+1. 本作用域（含后代）内，本轮可向当前 JOIN 贡献的上游一旦失败，JOIN 随即失败。同一作用域内，回边从上一轮 JOIN 实际派生的任务开启下一轮；前一轮分支的迟到贡献不会重开 JOIN。
 2. 活跃上游等待：有活跃上游时继续收集。若一组 `collecting` JOIN 实例形成环，且全部活跃阻塞者都在环内，这些实例以 `cyclic JOIN dependency` 失败；
-3. 槽位终态验收：所有上游终结后，全部 `required` 槽位均已收到贡献则转 `pending`，任一缺失则转 `failed`（天然支持 XOR-Merge 条件分支汇聚到必填槽 `T`、同节点混写必填与可选槽及 `on_error` 降级兜底）。
+3. 槽位终态验收：所有上游终结后，全部 `required` 槽位均已收到贡献则转 `pending`，任一缺失则排队处理收集失败（天然支持 XOR-Merge 条件分支汇聚到必填槽 `T`、同节点混写必填与可选槽及 `on_error` 降级兜底）。
+
+JOIN 收集失败时，worker 会调用 `NodeContext::on_error`。回调可以通过 `task.input` 读取已收集的字段，通过 `error` 读取失败原因。如果这些字段能反序列化成节点的 `In`，则照常规划 `on_error` 和 `when_error` 失败边。输入不完整且无法解码时，任务以 `failed` 结束。
 
 ## 子图与对称箭头
 

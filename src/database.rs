@@ -1,5 +1,6 @@
 //! 数据库连接、引擎表初始化、健康检查与事务任务提交入口。
 
+use sqlx::Acquire;
 use std::{sync::Arc, time::Duration};
 
 use crate::error::StorageError;
@@ -36,7 +37,10 @@ impl From<sqlx::SqlitePool> for Database {
 impl Database<&mut sqlx::Transaction<'_, sqlx::Postgres>> {
     /// 在宿主事务内创建独立运行，同时建立入口所属的隔离作用域并发送 PG NOTIFY。
     pub async fn submit(self, task: Task) -> Result<RunHandle, StorageError> {
-        crate::backend::pgsql::submit_in_tx(self.0, task).await
+        let mut savepoint = self.0.begin().await?;
+        let run = crate::backend::pgsql::submit_in_tx(&mut savepoint, task).await?;
+        savepoint.commit().await?;
+        Ok(run)
     }
 }
 
@@ -44,7 +48,10 @@ impl Database<&mut sqlx::Transaction<'_, sqlx::Postgres>> {
 impl Database<&mut sqlx::Transaction<'_, sqlx::Sqlite>> {
     /// 提交独立运行的入口；调用方使用 `BEGIN IMMEDIATE` 事务可避免读升写触发 `SQLITE_BUSY`。
     pub async fn submit(self, task: Task) -> Result<RunHandle, StorageError> {
-        crate::backend::sqlite::submit_in_tx(self.0, task).await
+        let mut savepoint = self.0.begin().await?;
+        let run = crate::backend::sqlite::submit_in_tx(&mut savepoint, task).await?;
+        savepoint.commit().await?;
+        Ok(run)
     }
 }
 
@@ -154,14 +161,14 @@ impl Database {
             #[cfg(feature = "pg")]
             DatabasePool::Postgres(pool) => {
                 let mut tx = pool.begin().await?;
-                let run = Self::in_transaction(&mut tx).submit(task).await?;
+                let run = crate::backend::pgsql::submit_in_tx(&mut tx, task).await?;
                 tx.commit().await?;
                 Ok(run)
             }
             #[cfg(feature = "sqlite")]
             DatabasePool::Sqlite(pool) => {
                 let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-                let run = Self::in_transaction(&mut tx).submit(task).await?;
+                let run = crate::backend::sqlite::submit_in_tx(&mut tx, task).await?;
                 tx.commit().await?;
                 Ok(run)
             }
@@ -198,9 +205,10 @@ impl Database {
     ) -> Option<tokio::task::JoinHandle<()>> {
         match &self.0 {
             #[cfg(feature = "pg")]
-            DatabasePool::Postgres(pool) => {
-                Some(crate::backend::pgsql::spawn_wake_listener(pool.clone(), on_wake))
-            }
+            DatabasePool::Postgres(pool) => Some(crate::backend::pgsql::spawn_wake_listener(
+                pool.clone(),
+                on_wake,
+            )),
             #[cfg(feature = "sqlite")]
             DatabasePool::Sqlite(_) => {
                 let _ = on_wake;

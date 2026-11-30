@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use std::{marker::PhantomData, sync::Arc, time::Duration};
 use tokio::sync::{Semaphore, mpsc};
 use workflow_engine::{
-    Edge, Engine, Graph, JoinInput, JoinNode, Node, NodeContext, NodeError, TaskRecord, TaskStatus,
+    Edge, Engine, Failed, Graph, JoinInput, JoinNode, Node, NodeContext, NodeError, TaskRecord,
     workflow,
 };
 
@@ -34,6 +34,12 @@ impl NodeContext for Context {
 
     async fn on_success(&mut self, task: &TaskRecord, output: &Value) {
         let _ = self.results.send((task.clone(), output.clone()));
+    }
+
+    async fn on_error(&mut self, task: &TaskRecord, error: &NodeError) {
+        if task.name == "joined" {
+            let _ = self.results.send((task.clone(), json!(error)));
+        }
     }
 }
 
@@ -127,7 +133,8 @@ async fn read_scopes(url: &str, workflow_id: &str) -> Vec<ScopeRow> {
 }
 
 async fn read_task_status(url: &str, workflow_id: &str, name: &str) -> Option<String> {
-    let sql = "SELECT status FROM tasks WHERE workflow_id=$1 AND name=$2 ORDER BY task_id DESC LIMIT 1";
+    let sql =
+        "SELECT status FROM tasks WHERE workflow_id=$1 AND name=$2 ORDER BY task_id DESC LIMIT 1";
     #[cfg(feature = "sqlite")]
     if url.starts_with("sqlite:") {
         let pool = sqlx::SqlitePool::connect(url).await.unwrap();
@@ -268,10 +275,7 @@ async fn nested(url: &str) {
     assert_eq!(finished.scope_id, None);
     assert_eq!(output["reports"].as_array().unwrap().len(), 3);
     let scopes = read_scopes(url, "nested-subgraphs").await;
-    let scopes: Vec<_> = scopes
-        .iter()
-        .filter(|s| s.run_id == run.run_id)
-        .collect();
+    let scopes: Vec<_> = scopes.iter().filter(|s| s.run_id == run.run_id).collect();
     assert_eq!(
         scopes.len(),
         6,
@@ -397,7 +401,8 @@ async fn reentry_starts_a_separate_join(url: &str) {
             edges { seed -> joined::values, seed -> check, check -> slow }
         }
         edges { group.slow -> relay, relay -> group.joined::values }
-    }.unwrap();
+    }
+    .unwrap();
     let workflow = engine.make(graph);
     for seed in [-1, 2] {
         let run = workflow.submit("group.seed", seed).await.unwrap();
@@ -661,11 +666,99 @@ async fn join_wait_cycles(url: &str) {
     })
     .await
     .expect("producer must settle");
-    assert_eq!(
-        read_joins().await,
-        vec![("failed".into(), Some("cyclic JOIN dependency".into())); 2]
-    );
-    workflow.shutdown().await;
+    // The closed-cycle verdict is routed asynchronously for each JOIN.
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let joins = read_joins().await;
+            if joins
+                .iter()
+                .all(|(status, _)| matches!(status.as_str(), "failed" | "superseded"))
+            {
+                assert_eq!(
+                    joins,
+                    vec![("failed".into(), Some("cyclic JOIN dependency".into())); 2]
+                );
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("cycle failure routing must settle");
+}
+
+async fn late_join_contributions_require_a_causal_backedge(url: &str) {
+    let engine = Engine::new(url).await.unwrap();
+    for recover in [false, true] {
+        let (results, _events) = mpsc::unbounded_channel();
+        let graph = workflow! {
+            workflow_id: format!("rounds-{recover}"); title: "JOIN rounds";
+            context: Context { results, task: None };
+            nodes { start => pass::<Vec<i32>>(), producer => FailOnNegative, joined => JoinNode::<ValuesJoin>::new() }
+            edges {
+                start ->* producer,
+                producer -> joined::values,
+                producer -> joined::values when_error(|e| e.input == -2) |> |_| 99,
+                joined -> producer when_error(move |_| recover) |> |_| 7,
+            }
+        }.unwrap();
+        let workflow = engine.make_with(
+            graph,
+            workflow_engine::WorkerOptions {
+                max_concurrency: 1,
+                ..Default::default()
+            },
+        );
+        let run = workflow.submit("start", [1, -1, 2, -2]).await.unwrap();
+        let tasks = tokio::time::timeout(Duration::from_secs(8), async {
+            let sql =
+                "SELECT name, status, input_json FROM tasks WHERE run_id = $1 ORDER BY task_id";
+            loop {
+                let rows: Vec<(String, String, Value)> = match engine.database().pool() {
+                    #[cfg(feature = "sqlite")]
+                    workflow_engine::DatabasePool::Sqlite(pool) => sqlx::query_as(sql)
+                        .bind(run.run_id)
+                        .fetch_all(pool)
+                        .await
+                        .unwrap(),
+                    #[cfg(feature = "pg")]
+                    workflow_engine::DatabasePool::Postgres(pool) => sqlx::query_as(sql)
+                        .bind(run.run_id)
+                        .fetch_all(pool)
+                        .await
+                        .unwrap(),
+                };
+                if rows.iter().all(|(_, status, _)| {
+                    matches!(status.as_str(), "succeeded" | "failed" | "superseded")
+                }) {
+                    break rows;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("all contributions and the causal recovery must settle");
+        workflow.shutdown().await;
+        let joins: Vec<_> = tasks
+            .iter()
+            .filter(|(name, _, _)| name == "joined")
+            .map(|(_, status, input)| (status.clone(), input.clone()))
+            .collect();
+        let expected = if recover {
+            vec![
+                ("superseded".to_owned(), json!({"values":[10]})),
+                ("succeeded".to_owned(), json!({"values":[70]})),
+            ]
+        } else {
+            vec![("failed".to_owned(), json!({"values":[10]}))]
+        };
+        assert_eq!(joins, expected);
+        let late = tasks
+            .iter()
+            .find(|(name, _, input)| name == "producer" && input == &json!(-2))
+            .unwrap();
+        assert_eq!(late.1, "failed");
+    }
 }
 
 #[cfg(feature = "sqlite")]
@@ -681,6 +774,7 @@ async fn sqlite_nested_scopes_and_entry_correlation() {
     shared_store_uses_each_graphs_join_rules(&url).await;
     join_wait_cycles(&url).await;
     reentry_starts_a_separate_join(&url).await;
+    late_join_contributions_require_a_causal_backedge(&url).await;
     let _ = std::fs::remove_file(path);
 }
 
@@ -707,6 +801,7 @@ async fn postgres_nested_scopes_and_entry_correlation() {
     shared_store_uses_each_graphs_join_rules(&url).await;
     join_wait_cycles(&url).await;
     reentry_starts_a_separate_join(&url).await;
+    late_join_contributions_require_a_causal_backedge(&url).await;
 
     let _ = sqlx::query(&format!(r#"DROP SCHEMA IF EXISTS "{schema}" CASCADE"#))
         .execute(&admin)
@@ -844,7 +939,7 @@ async fn retry_and_recovery_join(url: &str) {
 
     // 3) Required slot skipped via when(false) settles collecting JOIN as Failed (no zombie).
     let zombie_id = format!("zombie-cleanup-{}", uuid::Uuid::new_v4());
-    let (z_tx, _z_rx) = mpsc::unbounded_channel();
+    let (z_tx, mut z_rx) = mpsc::unbounded_channel();
     #[derive(Debug, Clone, Serialize, Deserialize, JoinInput)]
     struct RequiredPair {
         a: i32,
@@ -859,28 +954,38 @@ async fn retry_and_recovery_join(url: &str) {
             a => pass::<i32>(),
             b => pass::<i32>(),
             joined => JoinNode::<RequiredPair>::new(),
+            typed_alert => pass::<Failed<RequiredPair>>(),
         }
         edges {
             start -> a,
             start -> b when(|_| false),
             a -> joined::a,
             b -> joined::b,
+            joined -> typed_alert on_error,
         }
     }
     .unwrap();
     let zombie_wf = engine.make(zombie_graph);
-    let _run = zombie_wf.submit("start", 1).await.unwrap();
-    let status = tokio::time::timeout(Duration::from_secs(8), async {
+    zombie_wf.submit("start", 1).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(8), async {
         loop {
-            if let Some(status) = read_task_status(url, &zombie_id, "joined").await
-                && status != TaskStatus::Collecting.as_str()
-            {
-                break status;
+            let (task, output) = z_rx.recv().await.unwrap();
+            if task.name == "joined" {
+                assert_eq!(task.input, json!({"a":1}));
+                assert_eq!(output, json!(NodeError::permanent("upstream dependency did not contribute")));
+                break;
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await
-    .expect("missing required slot must fail collecting JOIN instead of hanging");
-    assert_eq!(status, TaskStatus::Failed.as_str());
+    .expect("the failure hook must receive the incomplete JOIN input");
+    assert_eq!(
+        read_task_status(url, &zombie_id, "joined").await.as_deref(),
+        Some("failed")
+    );
+    assert!(
+        read_task_status(url, &zombie_id, "typed_alert")
+            .await
+            .is_none()
+    );
 }

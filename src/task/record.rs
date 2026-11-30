@@ -96,6 +96,7 @@ pub struct TaskRecord {
     pub input: Value,
     /// 节点输出以 JSON 落库，尚未写入时为 None。
     pub output: Option<Value>,
+    /// 待重试时记录上次诊断。认领后若仍有错误，worker 直接处理最终失败。
     pub error: Option<String>,
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub updated_at: chrono::DateTime<chrono::Utc>,

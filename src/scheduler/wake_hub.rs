@@ -6,7 +6,11 @@ use std::{
     time::Duration,
 };
 
-use tokio::{sync::Notify, task::JoinHandle, time::sleep};
+use tokio::{
+    sync::Notify,
+    task::JoinHandle,
+    time::{Instant, sleep_until},
+};
 use tracing::error;
 
 use crate::task::TaskStore;
@@ -153,6 +157,7 @@ impl WakeHub {
 }
 
 async fn shared_poll_loop(hub_weak: Weak<WakeHub>) {
+    let mut last_poll = Instant::now();
     loop {
         let Some(hub) = hub_weak.upgrade() else {
             return;
@@ -165,8 +170,9 @@ async fn shared_poll_loop(hub_weak: Weak<WakeHub>) {
         drop(hub);
 
         tokio::select! {
+            biased;
+            _ = sleep_until(last_poll + interval) => {}
             _ = changed.notified() => continue,
-            _ = sleep(interval) => {}
         }
 
         let Some(hub) = hub_weak.upgrade() else {
@@ -186,5 +192,6 @@ async fn shared_poll_loop(hub_weak: Weak<WakeHub>) {
                 error!(error = %error, "shared poller query failed");
             }
         }
+        last_poll = Instant::now();
     }
 }

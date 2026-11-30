@@ -4,17 +4,15 @@ use serde_json::json;
 use sqlx::{SqlitePool, sqlite::SqliteConnectOptions, sqlite::SqlitePoolOptions, types::Json};
 
 use super::{SqliteTaskRepo, SqliteTx, TaskRow, scope};
+use crate::Database;
+use crate::backend::task_fixture::{TaskSeed, join_plan, plan, scoped_plan};
 use crate::backend::{
     ROW_COLS, common::enqueue_fanouts_and_advance, graph_fixture::graph as make_graph,
     sqlite::migrate,
 };
-use crate::Database;
-use crate::backend::task_fixture::{TaskSeed, join_plan, plan, scoped_plan};
 use crate::error::StorageError;
 use crate::graph::{Graph, MergeMode, NodeKind};
-use crate::task::{
-    Dispatch, MAX_ATTEMPTS, Successor, TaskStore, store::FanoutSource,
-};
+use crate::task::{Dispatch, MAX_ATTEMPTS, Successor, TaskStore, store::FanoutSource};
 use crate::{TaskRecord, TaskStatus};
 use NodeKind::{Join, Normal};
 
@@ -125,14 +123,8 @@ impl SqliteTaskRepo {
             single_rules
                 .affected_scope_depths
                 .insert(Arc::from(task.name.as_str()), vec![path.len()]);
-            enqueue_fanouts_and_advance(
-                &mut SqliteTx(&mut tx),
-                &source,
-                &[],
-                &single_rules,
-                None,
-            )
-            .await?;
+            enqueue_fanouts_and_advance(&mut SqliteTx(&mut tx), &source, &[], &single_rules, None)
+                .await?;
         }
         let row = sqlx::query_as::<_, TaskRow>(&format!(
             "SELECT {ROW_COLS} FROM tasks WHERE task_id = ?1"
@@ -191,7 +183,13 @@ async fn migration_is_idempotent_and_task_values_round_trip() {
         .fetch_all(&pool)
         .await
         .unwrap();
-    for removed in ["task_type", "depends_on_names", "claimed_by", "join_state", "max_attempts"] {
+    for removed in [
+        "task_type",
+        "depends_on_names",
+        "claimed_by",
+        "join_state",
+        "max_attempts",
+    ] {
         assert!(!columns.iter().any(|column| column == removed));
     }
 
@@ -278,7 +276,10 @@ async fn migration_is_idempotent_and_task_values_round_trip() {
         )
         .await
         .unwrap();
-    for (run_id, scope_id) in [(Some(first.run_id), Some(i64::MAX)), (Some(43), scoped.scope_id)] {
+    for (run_id, scope_id) in [
+        (Some(first.run_id), Some(i64::MAX)),
+        (Some(43), scoped.scope_id),
+    ] {
         let invalid = TaskSeed {
             run_id,
             scope_id,
@@ -318,7 +319,19 @@ async fn settlement_promotes_a_waiting_join_when_the_last_source_emits_no_succes
 
     assert!(repo.claim_many("deps", 0).await.unwrap().is_empty());
     let claimed = repo.claim_many("deps", 10).await.unwrap();
-    assert_eq!(claimed.len(), 2);
+    assert_eq!(claimed.len(), 3);
+    let rejected = claimed
+        .iter()
+        .find(|task| task.task_id == missing.task_id)
+        .unwrap();
+    repo.settle_failure(
+        rejected,
+        rejected.error.as_deref().unwrap(),
+        &[],
+        graph.settlement_rules(),
+    )
+    .await
+    .unwrap();
     assert_eq!(claimed[0].task_id, root.task_id);
     assert_eq!(claimed[0].attempt, 1);
     assert!(claimed[0].lease_until.is_some());
@@ -329,7 +342,12 @@ async fn settlement_promotes_a_waiting_join_when_the_last_source_emits_no_succes
     repo.settle_success(
         &claimed[0],
         &input,
-        &[join_plan("child", "root", MergeMode::Set, vec![input.clone()])],
+        &[join_plan(
+            "child",
+            "root",
+            MergeMode::Set,
+            vec![input.clone()],
+        )],
         rules,
     )
     .await
@@ -454,6 +472,18 @@ async fn exhausted_tasks_are_claimed_for_fenced_final_failure_settlement() {
     assert_eq!(exhausted.attempt, 5);
     assert!(exhausted.lease_until.is_none());
     assert_eq!(exhausted.error, recovery.error);
+    let rejected = repo.claim_many("retry", 1).await.unwrap().remove(0);
+    assert_eq!(rejected.task_id, child.task_id);
+    let original_reason = rejected.error.as_deref().unwrap();
+    repo.release_claim(&rejected, Some("worker restarted"), None)
+        .await
+        .unwrap();
+    let reclaimed = repo.claim_many("retry", 1).await.unwrap().remove(0);
+    assert_eq!(reclaimed.attempt, rejected.attempt + 1);
+    assert_eq!(reclaimed.error.as_deref(), Some(original_reason));
+    repo.settle_failure(&reclaimed, original_reason, &[], rules)
+        .await
+        .unwrap();
     assert_eq!(get(&repo, &child).await.status, TaskStatus::Failed);
     assert!(repo.claim_many("retry", 1).await.unwrap().is_empty());
 
@@ -537,7 +567,12 @@ async fn join_merges_across_parents_and_waits_for_all_predecessors() {
     repo.settle_success(
         &claimed[0],
         &json!("a"),
-        &[join_plan("collect", "image", MergeMode::Append, vec![json!("a")])],
+        &[join_plan(
+            "collect",
+            "image",
+            MergeMode::Append,
+            vec![json!("a")],
+        )],
         rules,
     )
     .await
@@ -553,7 +588,12 @@ async fn join_merges_across_parents_and_waits_for_all_predecessors() {
     repo.settle_success(
         &claimed[1],
         &json!("b"),
-        &[join_plan("collect", "image", MergeMode::Append, vec![json!("b")])],
+        &[join_plan(
+            "collect",
+            "image",
+            MergeMode::Append,
+            vec![json!("b")],
+        )],
         rules,
     )
     .await
@@ -573,7 +613,12 @@ async fn join_merges_across_parents_and_waits_for_all_predecessors() {
     repo.settle_success(
         &text_claim,
         &json!("text"),
-        &[join_plan("collect", "text", MergeMode::Set, vec![json!("text")])],
+        &[join_plan(
+            "collect",
+            "text",
+            MergeMode::Set,
+            vec![json!("text")],
+        )],
         rules,
     )
     .await
@@ -681,7 +726,11 @@ async fn success_and_all_fanouts_commit_or_roll_back_together() {
     let valid = plan("child", vec![json!("a"), json!("b")]);
     let scoped = Successor {
         dispatch: Dispatch::PerInputScope,
-        ..scoped_plan("analysis.child", &["analysis"], vec![json!("a"), json!("b")])
+        ..scoped_plan(
+            "analysis.child",
+            &["analysis"],
+            vec![json!("a"), json!("b")],
+        )
     };
     let invalid = plan("invalid", vec![json!({})]);
     sqlx::query("CREATE TRIGGER reject_invalid BEFORE INSERT ON tasks WHEN NEW.name = 'invalid' BEGIN SELECT RAISE(ABORT, 'invalid successor'); END")
@@ -795,7 +844,11 @@ async fn failure_and_recovery_fanouts_are_atomic_and_do_not_depend_on_failed_par
     assert_eq!(expired.scope_id, task.scope_id);
     assert_eq!(claimed.scope_id, task.scope_id);
     let rules = graph.settlement_rules();
-    let recovery = scoped_plan("analysis.recovery", &["analysis"], vec![json!({"retry": true})]);
+    let recovery = scoped_plan(
+        "analysis.recovery",
+        &["analysis"],
+        vec![json!({"retry": true})],
+    );
     let invalid = plan("invalid", vec![json!({})]);
     sqlx::query("CREATE TRIGGER reject_invalid BEFORE INSERT ON tasks WHEN NEW.name = 'invalid' BEGIN SELECT RAISE(ABORT, 'invalid successor'); END")
         .execute(&pool).await.unwrap();
@@ -889,12 +942,29 @@ async fn release_and_settlement_stay_in_their_workflow() {
     let claim = repo.claim_many("ours", 1).await.unwrap().remove(0);
     assert_eq!(get(&repo, &theirs).await.status, TaskStatus::Pending);
     repo.claim_many("theirs", 1).await.unwrap();
-    repo.release_claim(&claim, None, None).await.unwrap();
+    repo.release_claim(&claim, Some("worker interrupted"), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        get(&repo, &ours).await.error.as_deref(),
+        Some("worker interrupted")
+    );
     let reclaimed = repo.claim_many("ours", 10).await.unwrap().remove(0);
     assert_eq!(reclaimed.attempt, 2);
+    assert!(reclaimed.error.is_none());
+    repo.schedule_retry(&reclaimed, "transient error", Duration::ZERO)
+        .await
+        .unwrap();
+    assert_eq!(
+        get(&repo, &ours).await.error.as_deref(),
+        Some("transient error")
+    );
+    let retried = repo.claim_many("ours", 10).await.unwrap().remove(0);
+    assert_eq!(retried.attempt, 3);
+    assert!(retried.error.is_none());
     assert!(repo.claim_many("theirs", 1).await.unwrap().is_empty());
 
-    repo.settle_success(&reclaimed, &json!("ours"), &[], graph.settlement_rules())
+    repo.settle_success(&retried, &json!("ours"), &[], graph.settlement_rules())
         .await
         .unwrap();
     assert_eq!(get(&repo, &ours).await.status, TaskStatus::Succeeded);
@@ -903,7 +973,7 @@ async fn release_and_settlement_stay_in_their_workflow() {
 }
 
 #[tokio::test]
-async fn failed_predecessors_cascade_and_late_joins_are_failed_immediately() {
+async fn failed_predecessors_queue_failures_for_existing_and_late_joins() {
     let (pool, repo, declared) = memory_repo(
         "cascade",
         &[
@@ -959,7 +1029,7 @@ async fn failed_predecessors_cascade_and_late_joins_are_failed_immediately() {
     sqlx::query(
         r#"
         CREATE TRIGGER reject_cascade BEFORE UPDATE OF status ON tasks
-        WHEN NEW.workflow_id = 'cascade' AND OLD.name = 'join' AND NEW.status = 'failed'
+        WHEN NEW.workflow_id = 'cascade' AND OLD.name = 'join' AND NEW.error IS NOT NULL
         BEGIN
             SELECT RAISE(ABORT, 'injected cascade failure');
         END
@@ -990,7 +1060,12 @@ async fn failed_predecessors_cascade_and_late_joins_are_failed_immediately() {
         .unwrap();
     assert_eq!(get(&repo, &root).await.status, TaskStatus::Failed);
     assert_eq!(get(&repo, &child).await.status, TaskStatus::Pending);
-    assert_eq!(get(&repo, &join).await.status, TaskStatus::Failed);
+    let rejected = get(&repo, &join).await;
+    assert_eq!(rejected.status, TaskStatus::Pending);
+    assert_eq!(
+        rejected.error.as_deref(),
+        Some("upstream dependency failed")
+    );
     assert_eq!(
         get(&repo, &other_run).await.status,
         TaskStatus::Collecting,
@@ -1008,9 +1083,13 @@ async fn failed_predecessors_cascade_and_late_joins_are_failed_immediately() {
         )
         .await
         .unwrap();
-    assert_eq!(late.status, TaskStatus::Failed);
+    assert_eq!(late.status, TaskStatus::Pending);
+    assert_eq!(
+        late.error.as_deref(),
+        Some("upstream dependency failed")
+    );
     let claims = repo.claim_many("cascade", 10).await.unwrap();
-    assert_eq!(claims.len(), 2);
+    assert_eq!(claims.len(), 4);
     assert!(claims.iter().any(|task| task.task_id == child.task_id));
 }
 
@@ -1092,7 +1171,7 @@ async fn cascade_matches_runs_only_for_join_predecessors() {
             let expected = if target.name != "join" {
                 TaskStatus::Running
             } else if target.run_id == source_run {
-                TaskStatus::Failed
+                TaskStatus::Pending
             } else {
                 TaskStatus::Collecting
             };
@@ -1549,10 +1628,7 @@ async fn separate_pools_claim_without_duplicates_and_persist_after_reopening() {
     {
         repo.release_claim(running, None, None).await.unwrap();
     }
-    assert_eq!(
-        repo.claim_many("concurrent", 40).await.unwrap().len(),
-        39
-    );
+    assert_eq!(repo.claim_many("concurrent", 40).await.unwrap().len(), 39);
     let next = repo
         .seed_task(graph, &new_task("concurrent", "after_reopen"))
         .await

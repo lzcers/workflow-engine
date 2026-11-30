@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
-pub(crate) use tx::{BackendTx, NewTaskRow};
+pub(crate) use tx::{BackendTx, JoinRound, NewTaskRow};
 
 use crate::{
     error::StorageError,
@@ -67,7 +67,10 @@ pub(crate) async fn enqueue_fanouts_and_advance<Tx: BackendTx>(
     if has_fanouts {
         let chain = match preloaded_chain {
             Some(chain) => chain,
-            None => tx.load_scope_chain(source.workflow_id, source.scope_id).await?,
+            None => {
+                tx.load_scope_chain(source.workflow_id, source.scope_id)
+                    .await?
+            }
         };
         let mut shared_entries = ScopeEntries::new();
         let mut pending_batch: Vec<(Arc<str>, Option<i64>, &Value)> = Vec::new();
@@ -127,9 +130,16 @@ pub(crate) async fn enqueue_fanouts_and_advance<Tx: BackendTx>(
                         .get(plan.dst.as_ref())
                         .map(|r| r.optional_append_slots.as_slice())
                         .unwrap_or(&[]);
-                    collect_join(tx, source, plan, scope_id, optional_append_slots, key, merge)
-                        .await?;
-                    touched_join = true;
+                    touched_join |= collect_join(
+                        tx,
+                        source,
+                        plan,
+                        scope_id,
+                        optional_append_slots,
+                        key,
+                        merge,
+                    )
+                    .await?;
                 }
             }
         }
@@ -149,6 +159,11 @@ pub(crate) async fn enqueue_fanouts_and_advance<Tx: BackendTx>(
         }
     }
 
+    // 若失败边只有迟到的 JOIN 贡献，实际没有后继接管这个失败。
+    if has_fanouts && !created_pending && !touched_join {
+        tx.fail_if_unhandled(source).await?;
+    }
+
     if !rules.join_rules.is_empty()
         && (has_affected_joins || touched_join)
         && tx
@@ -161,7 +176,9 @@ pub(crate) async fn enqueue_fanouts_and_advance<Tx: BackendTx>(
         let transitions = join::advance_joins(&tasks, &scopes, &rules.join_rules);
 
         if !transitions.failed.is_empty() {
-            tx.fail_joins(source.workflow_id, &transitions.failed).await?;
+            tx.queue_join_failures(source.workflow_id, &transitions.failed)
+                .await?;
+            created_pending = true;
         }
         if !transitions.ready.is_empty() {
             tx.mark_joins_pending(source.workflow_id, &transitions.ready)
@@ -181,20 +198,34 @@ async fn collect_join<Tx: BackendTx>(
     optional_append_slots: &[String],
     key: &str,
     merge: MergeMode,
-) -> Result<(), StorageError> {
-    let existing = tx
-        .find_collecting_join(
-            source.workflow_id,
-            source.run_id,
-            scope_id,
-            plan.dst.as_ref(),
-        )
+) -> Result<bool, StorageError> {
+    let rounds = tx
+        .recent_join_rounds(source.workflow_id, source.run_id, scope_id, &plan.dst)
         .await?;
-    if let Some((id, mut parents, input)) = existing {
+    let mut rounds = rounds.into_iter();
+    let latest = rounds.next();
+    let previous = match &latest {
+        Some(round) if round.collecting.is_some() => rounds.next().map(|r| r.id),
+        _ => latest.as_ref().map(|r| r.id),
+    };
+    if let Some(previous) = previous
+        && !tx
+            .has_task_ancestor(source.workflow_id, source.run_id, source.task_id, previous)
+            .await?
+    {
+        // 旧分支的迟到贡献不能重新打开已经结束的汇合。
+        return Ok(false);
+    }
+    if let Some(JoinRound {
+        id,
+        collecting: Some((mut parents, input)),
+    }) = latest
+    {
         if !parents.contains(&source.task_id) {
             parents.push(source.task_id);
         }
-        let updated = merge_join_slot(Some(input), optional_append_slots, key, merge, &plan.inputs)?;
+        let updated =
+            merge_join_slot(Some(input), optional_append_slots, key, merge, &plan.inputs)?;
         tx.update_collecting_join(source.workflow_id, id, &parents, &updated)
             .await?;
     } else {
@@ -202,5 +233,5 @@ async fn collect_join<Tx: BackendTx>(
         tx.insert_collecting_join(source, plan.dst.as_ref(), scope_id, &initial)
             .await?;
     }
-    Ok(())
+    Ok(true)
 }

@@ -21,6 +21,54 @@ use crate::{TaskRecord, TaskStatus};
 
 use crate::backend::graph_fixture::graph as build_graph;
 
+#[tokio::test]
+async fn listener_receives_notifications_while_the_only_task_connection_is_in_use() {
+    let Some(db) = connect_test().await else {
+        return;
+    };
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(db.database_url())
+        .await
+        .unwrap();
+    let mut task_connection = pool.acquire().await.unwrap();
+    let payload = uuid::Uuid::new_v4().to_string();
+    let expected = payload.clone();
+    let received = Arc::new(tokio::sync::Notify::new());
+    let signal = received.clone();
+    let listener = super::super::spawn_wake_listener(
+        pool.clone(),
+        Arc::new(move |id| {
+            if id == expected {
+                signal.notify_one();
+            }
+            true
+        }),
+    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            sqlx::query("SELECT pg_notify($1, $2)")
+                .bind(super::super::PG_NOTIFY_CHANNEL)
+                .bind(&payload)
+                .execute(&mut *task_connection)
+                .await
+                .unwrap();
+            tokio::select! {
+                _ = received.notified() => break,
+                _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+            }
+        }
+    })
+    .await
+    .expect("the listener must have its own connection");
+    drop(task_connection);
+    pool.close().await;
+    tokio::time::timeout(Duration::from_secs(2), listener)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
 impl PgTaskRepo {
     /// Seed an arbitrary run and scope for scheduler and settlement tests.
     async fn seed_task<Ctx>(
@@ -96,14 +144,8 @@ impl PgTaskRepo {
             single_rules
                 .affected_scope_depths
                 .insert(Arc::from(task.name.as_str()), vec![path.len()]);
-            enqueue_fanouts_and_advance(
-                &mut PgTx(&mut tx),
-                &source,
-                &[],
-                &single_rules,
-                None,
-            )
-            .await?;
+            enqueue_fanouts_and_advance(&mut PgTx(&mut tx), &source, &[], &single_rules, None)
+                .await?;
         }
         tx.commit().await?;
         Ok(self.get(&task.workflow_id, task_id).await?.unwrap())
@@ -368,14 +410,9 @@ async fn normal_fanout_creates_each_input_independently() {
             if isolated {
                 fanout.dispatch = Dispatch::PerInputScope;
             }
-            repo.settle_success(
-                source,
-                &json!({}),
-                &[fanout],
-                graph.settlement_rules(),
-            )
-            .await
-            .unwrap();
+            repo.settle_success(source, &json!({}), &[fanout], graph.settlement_rules())
+                .await
+                .unwrap();
             let rows = repo.list_all(&workflow_id).await.unwrap();
             let generated: Vec<_> = rows
                 .iter()
@@ -570,7 +607,7 @@ async fn fail_and_enqueue_marks_superseded_or_failed_atomically() {
 
     sqlx::query(
         "ALTER TABLE tasks ADD CONSTRAINT reject_cascade \
-         CHECK (name <> 'audio_join' OR status <> 'failed')",
+         CHECK (name <> 'audio_join' OR error IS NULL)",
     )
     .execute(database.pool())
     .await
@@ -605,7 +642,11 @@ async fn fail_and_enqueue_marks_superseded_or_failed_atomically() {
             .unwrap()
             .unwrap();
         let expected = if dependent.name == "audio_join" && dependent.run_id == failed.run_id {
-            TaskStatus::Failed
+            assert_eq!(
+                settled.error.as_deref(),
+                Some("upstream dependency failed")
+            );
+            TaskStatus::Pending
         } else {
             dependent.status
         };
@@ -626,11 +667,24 @@ async fn releasing_a_claim_stays_in_its_workflow() {
     let our_claim = repo.claim_many("release_ours", 1).await.unwrap().remove(0);
     let _other_claim = repo.claim_many("release_other", 1).await.unwrap().remove(0);
 
-    repo.release_claim(&our_claim, None, None).await.unwrap();
+    repo.release_claim(&our_claim, Some("worker interrupted"), None)
+        .await
+        .unwrap();
+    let released = repo.get("release_ours", ours.task_id).await.unwrap().unwrap();
+    assert_eq!(released.error.as_deref(), Some("worker interrupted"));
     let reclaimed = repo.claim_many("release_ours", 5).await.unwrap();
     assert_eq!(reclaimed.len(), 1);
     assert_eq!(reclaimed[0].task_id, ours.task_id);
     assert_eq!(reclaimed[0].attempt, 2);
+    assert!(reclaimed[0].error.is_none());
+    repo.schedule_retry(&reclaimed[0], "transient error", Duration::ZERO)
+        .await
+        .unwrap();
+    let pending = repo.get("release_ours", ours.task_id).await.unwrap().unwrap();
+    assert_eq!(pending.error.as_deref(), Some("transient error"));
+    let retried = repo.claim_many("release_ours", 1).await.unwrap().remove(0);
+    assert_eq!(retried.attempt, 3);
+    assert!(retried.error.is_none());
 
     assert!(
         repo.claim_many("release_other", 5)
@@ -750,26 +804,32 @@ async fn exhausted_claims_recover_through_atomic_failure_settlement() {
     let claim = repo.claim_many("zero-budget", 1).await.unwrap().remove(0);
     assert_eq!(claim.attempt, MAX_ATTEMPTS + 1);
     assert_eq!(claim.error.as_deref(), Some(BUDGET_EXHAUSTED_ERR));
-    repo.settle_failure(
-        &claim,
-        BUDGET_EXHAUSTED_ERR,
-        &[],
-        graph.settlement_rules(),
-    )
-    .await
-    .unwrap();
+    repo.settle_failure(&claim, BUDGET_EXHAUSTED_ERR, &[], graph.settlement_rules())
+        .await
+        .unwrap();
+    let routed = repo.claim_many("zero-budget", 1).await.unwrap().remove(0);
+    assert_eq!(routed.task_id, child.task_id);
+    let reason = "upstream dependency failed";
+    assert_eq!(routed.error.as_deref(), Some(reason));
+    sqlx::query("UPDATE tasks SET lease_until = clock_timestamp() - interval '1 second' WHERE workflow_id = $1 AND task_id = $2")
+        .bind("zero-budget")
+        .bind(child.task_id)
+        .execute(database.pool())
+        .await
+        .unwrap();
+    let reclaimed = repo.claim_many("zero-budget", 1).await.unwrap().remove(0);
+    assert_eq!(reclaimed.attempt, routed.attempt + 1);
+    assert_eq!(reclaimed.error.as_deref(), Some(reason));
+    repo.settle_failure(&reclaimed, reason, &[], graph.settlement_rules())
+        .await
+        .unwrap();
     for task_id in [zero.task_id, child.task_id] {
         let settled = repo.get("zero-budget", task_id).await.unwrap().unwrap();
         assert_eq!(settled.status, TaskStatus::Failed);
     }
 }
 
-async fn seed(
-    repo: &PgTaskRepo,
-    graph: &Graph<()>,
-    name: &str,
-    run_id: Option<i64>,
-) -> TaskRecord {
+async fn seed(repo: &PgTaskRepo, graph: &Graph<()>, name: &str, run_id: Option<i64>) -> TaskRecord {
     repo.seed_task(
         graph,
         &TaskSeed {
@@ -798,8 +858,7 @@ async fn reject_stale_writes(repo: &PgTaskRepo, rules: &SettlementRules, task: &
         Err(StorageError::ClaimLost { .. })
     ));
     assert!(matches!(
-        repo.settle_success(task, &json!("stale"), &[], rules)
-            .await,
+        repo.settle_success(task, &json!("stale"), &[], rules).await,
         Err(StorageError::ClaimLost { .. })
     ));
     assert!(matches!(
@@ -907,7 +966,12 @@ async fn expired_and_replaced_claims_cannot_write_or_release_a_new_owner() {
     repo.settle_success(
         &current,
         &json!("current"),
-        &[join_plan("dependent", "root", MergeMode::Set, vec![json!("current")])],
+        &[join_plan(
+            "dependent",
+            "root",
+            MergeMode::Set,
+            vec![json!("current")],
+        )],
         rules,
     )
     .await
@@ -1037,7 +1101,7 @@ async fn stale_join_transitions_preserve_a_newer_claim_and_terminal_result() {
         .unwrap();
 
     PgTx(&mut stale)
-        .fail_joins(id, &[(a.task_id, "stale verdict")])
+        .queue_join_failures(id, &[(a.task_id, "stale verdict")])
         .await
         .unwrap();
     PgTx(&mut stale)
@@ -1200,11 +1264,7 @@ async fn a_lease_that_expires_while_waiting_for_a_row_lock_cannot_be_used() {
                         .await
                 }
                 _ => {
-                    return worker_repo
-                        .renew_claim(&claim)
-                        .await
-                        .unwrap()
-                        .is_none();
+                    return worker_repo.renew_claim(&claim).await.unwrap().is_none();
                 }
             };
             matches!(result, Err(StorageError::ClaimLost { .. }))
@@ -1357,7 +1417,11 @@ async fn scoped_fanout_joins_and_failures_stay_within_their_branch() {
         let expected = if join.scope_id == scopes[0].scope_id {
             TaskStatus::Succeeded
         } else {
-            TaskStatus::Failed
+            assert_eq!(
+                join.error.as_deref(),
+                Some("upstream dependency failed")
+            );
+            TaskStatus::Pending
         };
         assert_eq!(join.status, expected);
     }
@@ -1368,6 +1432,6 @@ async fn scoped_fanout_joins_and_failures_stay_within_their_branch() {
     assert_eq!(report.scope_id, scopes[0].scope_id);
     assert_eq!(report.input, json!({"left": "a", "right": "a"}));
     let ready = repo.claim_many(workflow_id, 10).await.unwrap();
-    assert_eq!(ready.len(), 1);
-    assert_eq!(ready[0].task_id, report.task_id);
+    assert_eq!(ready.len(), 3);
+    assert!(ready.iter().any(|task| task.task_id == report.task_id));
 }
