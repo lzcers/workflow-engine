@@ -95,25 +95,27 @@ fn register(
     for item in &region.items {
         match item {
             RegionItem::Node(node) => {
-                let name = qualify(parent, &node.name.to_string());
+                let local_name = node.name.to_string();
                 // 保留内部变量的宏卫生，同时让 IDE 能定位 DSL 中的节点声明。
                 let span = Span::mixed_site().located_at(node.name.span());
                 let key = format_ident!("__workflow_node_{}", keys.len(), span = span);
-                if keys.insert(name.clone(), key.clone()).is_some() {
+                if keys
+                    .insert(qualify(parent, &local_name), key.clone())
+                    .is_some()
+                {
                     return Err(syn::Error::new_spanned(&node.name, "duplicate node name"));
                 }
-                let (title, description) = metadata(&node.attributes, &node.name.to_string())?;
+                let (title, description) = metadata(&node.attributes, &local_name)?;
                 let instance = &node.instance;
-                let owner = if parent.is_empty() {
-                    quote! { None }
+                let args = quote! { #local_name, #instance, #title, #description };
+                let register = if parent.is_empty() {
+                    quote! { node_key_with(#args) }
                 } else {
-                    quote! { Some(#parent) }
+                    quote! { node_in_subgraph_with_key(#parent, #args) }
                 };
                 statements.extend(quote! {
                     #[allow(unused_variables)]
-                    let (__workflow_builder, #key) = __workflow_builder.node_in_subgraph_with_key(
-                        #name, #instance, #title, #description, #owner
-                    );
+                    let (__workflow_builder, #key) = __workflow_builder.#register;
                 });
             }
             RegionItem::Subgraph(subgraph) => {

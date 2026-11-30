@@ -40,6 +40,7 @@ JOIN 就绪按**槽位满足度**与**作用域内上游状态**裁决：
 ## 子图与对称箭头
 
 - `subgraph name { ... }` 声明运行期隔离作用域，进入时写 `scopes` 表，隔离并发子图实例和 JOIN。手写构图时，`.subgraph("batch.stage", "Stage")` 从完整 ID 推导出父级 `batch`，父级也须在图中声明。
+- 手写注册成员时传入子图 ID 和局部节点名。例如 `builder.node_in_subgraph_with_key("batch.stage", "fetch", node, "抓取", "")` 返回新的构建器和标识为 `batch.stage.fetch` 的 `NodeKey`。根节点通过 `node_key` 或 `node_key_with` 注册。
 - 四种箭头构成 `单值/列表 × 共享/隔离作用域` 完整 2×2 对称矩阵：
 
 | 箭头 | 分发给目标的输入 | 作用域语义 | 收到空列表时 |

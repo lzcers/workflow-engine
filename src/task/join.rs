@@ -41,7 +41,7 @@ pub(crate) struct RunScope {
 #[derive(Debug, Default)]
 pub(crate) struct JoinTransitions {
     pub failed: Vec<(i64, &'static str)>,
-    pub ready: Vec<(i64, String)>,
+    pub ready: Vec<i64>,
 }
 
 enum Verdict {
@@ -211,7 +211,7 @@ pub(crate) fn advance_joins(
             };
             match index.evaluate(idx, rule, tasks, &statuses) {
                 Verdict::Failed(reason) => newly_failed.push((idx, reason)),
-                Verdict::Ready => ready.push((task.task_id, task.name.clone())),
+                Verdict::Ready => ready.push(task.task_id),
                 Verdict::WaitingOnJoins(blockers) => {
                     for blocker in blockers {
                         waits.add_edge(idx, blocker, ());

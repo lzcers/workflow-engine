@@ -203,7 +203,9 @@ fn validate_subgraph_desc(desc: &SubgraphDescription) -> Result<(), GraphError> 
     if desc.id.is_empty() || desc.title.trim().is_empty() {
         return Err(GraphError::EmptySubgraphMetadata);
     }
-    if qualified_parent(&desc.id) != desc.parent_id.as_deref() {
+    if desc.id.split('.').any(str::is_empty)
+        || qualified_parent(&desc.id) != desc.parent_id.as_deref()
+    {
         return Err(GraphError::InvalidQualification {
             kind: "subgraph",
             id: desc.id.clone(),
@@ -213,7 +215,7 @@ fn validate_subgraph_desc(desc: &SubgraphDescription) -> Result<(), GraphError> 
 }
 
 fn validate_node_owner(id: &str, subgraph: Option<&str>) -> Result<(), GraphError> {
-    if subgraph.is_some() && qualified_parent(id) != subgraph {
+    if subgraph.is_some() && (qualified_parent(id) != subgraph || id.ends_with('.')) {
         return Err(GraphError::InvalidQualification {
             kind: "node",
             id: id.to_owned(),

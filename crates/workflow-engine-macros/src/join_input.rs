@@ -212,10 +212,15 @@ pub fn expand_join_input(input: DeriveInput) -> Result<TokenStream> {
         }});
     }
 
+    let serde_path = container
+        .attrs
+        .custom_serde_path()
+        .cloned()
+        .unwrap_or_else(|| parse_quote!(::serde));
     let mut join_where = where_clause.cloned().unwrap_or_else(|| parse_quote!(where));
-    join_where
-        .predicates
-        .push(parse_quote!(Self: ::serde::Serialize + ::serde::de::DeserializeOwned + 'static));
+    join_where.predicates.push(
+        parse_quote!(Self: #serde_path::Serialize + #serde_path::de::DeserializeOwned + 'static),
+    );
 
     Ok(quote! {
         #[doc(hidden)]

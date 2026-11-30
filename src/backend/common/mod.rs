@@ -164,8 +164,8 @@ pub(crate) async fn enqueue_fanouts_and_advance<Tx: BackendTx>(
             tx.fail_joins(source.workflow_id, &transitions.failed).await?;
         }
         if !transitions.ready.is_empty() {
-            let ready_ids: Vec<i64> = transitions.ready.into_iter().map(|(id, _)| id).collect();
-            tx.mark_joins_pending(source.workflow_id, &ready_ids).await?;
+            tx.mark_joins_pending(source.workflow_id, &transitions.ready)
+                .await?;
             created_pending = true;
         }
     }

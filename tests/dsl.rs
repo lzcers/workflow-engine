@@ -392,14 +392,13 @@ fn nested_subgraphs_and_dynamic_conditional_join() {
     // 命令式子图与条件边对称校验（多条命令式 when 边可共写同一必填 Set 槽位）
     let builder = Graph::builder("dynamic", "Dynamic", Ctx)
         .subgraph("s1", "Stage 1")
+        .subgraph("s1.child", "Child")
         .subgraph("s2", "Stage 2");
-    let (builder, s1_a) =
-        builder.node_in_subgraph_with_key("s1.a", PassThrough, "a", "", Some("s1"));
-    let (builder, s1_b) =
-        builder.node_in_subgraph_with_key("s1.b", PassThrough, "b", "", Some("s1"));
-    let (builder, s2_b) =
-        builder.node_in_subgraph_with_key("s2.b", PassThrough, "b", "", Some("s2"));
-    let (builder, join) = builder.node_key("j", JoinNode::<NestedJoin>::new());
+    let (builder, s1_a) = builder.node_in_subgraph_with_key("s1.child", "a", PassThrough, "a", "");
+    let (builder, s1_b) = builder.node_in_subgraph_with_key("s1", "b", PassThrough, "b", "");
+    let (builder, s2_b) = builder.node_in_subgraph_with_key("s2", "b", PassThrough, "b", "");
+    let (builder, join) =
+        builder.node_key_with("s1.join", JoinNode::<NestedJoin>::new(), "Join", "");
     let dynamic = builder
         .edge(
             Edge::from(&s1_b)
@@ -420,14 +419,59 @@ fn nested_subgraphs_and_dynamic_conditional_join() {
         )
         .build()
         .unwrap();
-    assert_eq!(dynamic.subgraph_path("s1.a").unwrap(), ["s1"]);
-    assert_eq!(dynamic.subgraph_path("s2.b").unwrap(), ["s2"]);
+    assert_eq!(s1_a.name(), "s1.child.a");
+    assert_eq!(
+        dynamic.subgraph_path(s1_a.name()).unwrap(),
+        ["s1", "s1.child"]
+    );
+    assert_eq!(dynamic.subgraph_path(s1_b.name()).unwrap(), ["s1"]);
+    assert_eq!(dynamic.subgraph_path(s2_b.name()).unwrap(), ["s2"]);
+    assert!(dynamic.subgraph_path("s1.join").unwrap().is_empty());
+    for local_name in ["", "s1.a"] {
+        let (invalid, _) = Graph::builder("invalid", "Invalid", Ctx)
+            .subgraph("s1", "Stage 1")
+            .node_in_subgraph_with_key("s1", local_name, PassThrough, "a", "");
+        assert!(matches!(
+            invalid.build(),
+            Err(GraphError::InvalidQualification { kind: "node", .. })
+        ));
+    }
     assert!(matches!(
         Graph::builder("orphan", "Orphan", Ctx)
             .subgraph("s1.child", "Child")
             .build(),
         Err(GraphError::UnknownSubgraph(parent)) if parent == "s1"
     ));
+}
+
+#[test]
+fn subgraph_ids_reject_empty_segments() {
+    use workflow_engine::graph::SubgraphDescription;
+
+    let builder = || Graph::builder("paths", "Paths", Ctx).subgraph("batch", "Batch");
+    for (id, parent) in [
+        (".leaf", ""),
+        ("batch..leaf", "batch."),
+        ("batch.", "batch"),
+    ] {
+        let error = GraphError::InvalidQualification {
+            kind: "subgraph",
+            id: id.to_owned(),
+        };
+        assert_eq!(
+            builder().subgraph(id, "Leaf").build().err(),
+            Some(error.clone())
+        );
+
+        let mut description = builder().build().unwrap().describe();
+        description.subgraphs.push(SubgraphDescription {
+            id: id.to_owned(),
+            parent_id: Some(parent.to_owned()),
+            title: "Leaf".into(),
+            description: String::new(),
+        });
+        assert_eq!(description.validate_subgraphs(), Err(error));
+    }
 }
 
 #[test]

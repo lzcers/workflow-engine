@@ -87,8 +87,15 @@ pub fn graph(
                 .map(|&key| SlotSpec::new::<FixtureValue>(key, MergeMode::Append, true))
                 .collect()
         });
-        let (next, key) =
-            builder.node_in_subgraph_with_key(name, FixtureNode { slots }, name, "", subgraph);
+        let node = FixtureNode { slots };
+        let (next, key) = match subgraph {
+            Some(owner) => {
+                let (parent, local) = name.rsplit_once('.').expect("qualified fixture node");
+                assert_eq!(parent, owner);
+                builder.node_in_subgraph_with_key(owner, local, node, name, "")
+            }
+            None => builder.node_key_with(name, node, name, ""),
+        };
         builder = next;
         node_keys.insert(name, key);
     }

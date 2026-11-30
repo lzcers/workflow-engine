@@ -46,8 +46,7 @@ impl<Ctx: Send> GraphBuilder<Ctx> {
         title: impl Into<String>,
         description: impl Into<String>,
     ) -> Self {
-        self.node_in_subgraph_with_key(name, node, title, description, None)
-            .0
+        self.node_key_with(name, node, title, description).0
     }
 
     /// 注册根节点并返回类型化 [`NodeKey`]，便于命令式强类型建边。
@@ -69,7 +68,7 @@ impl<Ctx: Send> GraphBuilder<Ctx> {
         title: impl Into<String>,
         description: impl Into<String>,
     ) -> (Self, NodeKey<Ctx, N>) {
-        self.node_in_subgraph_with_key(name, node, title, description, None)
+        self.register_node(name.into(), node, title, description, None)
     }
 
     /// 声明子图。完整点路径决定父级，例如 `batch.analysis` 的父级为 `batch`。
@@ -95,16 +94,28 @@ impl<Ctx: Send> GraphBuilder<Ctx> {
         self
     }
 
-    /// 注册子图成员并返回类型化标识；归属与边端点独立。
+    /// 用子图的完整 ID 和单段局部名称注册成员，返回带完整节点 ID 的 [`NodeKey`]。
+    /// 例如子图 `batch.stage` 的成员 `fetch` 注册为 `batch.stage.fetch`。
     pub fn node_in_subgraph_with_key<N: Node<Ctx> + 'static>(
+        self,
+        subgraph_id: &str,
+        local_name: impl AsRef<str>,
+        node: N,
+        title: impl Into<String>,
+        description: impl Into<String>,
+    ) -> (Self, NodeKey<Ctx, N>) {
+        let name = format!("{subgraph_id}.{}", local_name.as_ref());
+        self.register_node(name.into(), node, title, description, Some(subgraph_id))
+    }
+
+    fn register_node<N: Node<Ctx> + 'static>(
         mut self,
-        name: impl Into<Arc<str>>,
+        name: Arc<str>,
         node: N,
         title: impl Into<String>,
         description: impl Into<String>,
         subgraph_id: Option<&str>,
     ) -> (Self, NodeKey<Ctx, N>) {
-        let name: Arc<str> = name.into();
         self.nodes.push((
             name.clone(),
             GraphNode {
