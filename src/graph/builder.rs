@@ -19,7 +19,11 @@ pub struct GraphBuilder<Ctx> {
 }
 
 impl<Ctx: Send> GraphBuilder<Ctx> {
-    pub fn new(workflow_id: impl Into<String>, title: impl Into<String>, context: Ctx) -> Self {
+    pub(super) fn new(
+        workflow_id: impl Into<String>,
+        title: impl Into<String>,
+        context: Ctx,
+    ) -> Self {
         Self {
             workflow_id: workflow_id.into(),
             title: title.into(),
@@ -33,20 +37,7 @@ impl<Ctx: Send> GraphBuilder<Ctx> {
 
     /// 注册节点实例（支持静态 `&str` 或动态 `String`/`Arc<str>`）。
     pub fn node<N: Node<Ctx> + 'static>(self, name: impl Into<Arc<str>>, node: N) -> Self {
-        let name: Arc<str> = name.into();
-        let title = name.to_string();
-        self.node_with(name, node, title, "")
-    }
-
-    /// 注册节点并附加展示标题与说明。
-    pub fn node_with<N: Node<Ctx> + 'static>(
-        self,
-        name: impl Into<Arc<str>>,
-        node: N,
-        title: impl Into<String>,
-        description: impl Into<String>,
-    ) -> Self {
-        self.node_key_with(name, node, title, description).0
+        self.node_key(name, node).0
     }
 
     /// 注册根节点并返回类型化 [`NodeKey`]，便于命令式强类型建边。
