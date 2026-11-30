@@ -91,6 +91,17 @@ impl<Ctx> Graph<Ctx> {
         self.nodes.get(name).map(|entry| entry.slots.is_some())
     }
 
+    /// 按节点名排序的外部触发声明；只读取声明，不建立监听。
+    pub fn triggers(&self) -> Vec<(&str, Trigger)> {
+        let mut triggers: Vec<_> = self
+            .nodes
+            .iter()
+            .filter_map(|(name, entry)| entry.node.trigger().map(|t| (name.as_ref(), t)))
+            .collect();
+        triggers.sort_by(|left, right| left.0.cmp(right.0));
+        triggers
+    }
+
     /// 入口提交前的强类型输入预校验（直接借用 `&Value`，零额外克隆）。
     pub fn validate_input(&self, name: &str, input: &Value) -> Result<(), EngineError> {
         let entry = self
@@ -107,21 +118,12 @@ impl<Ctx> Graph<Ctx> {
             .nodes
             .get(entry)
             .ok_or_else(|| EngineError::UnknownNode(entry.to_owned()))?;
-        node.node.validate_input(&input).map_err(EngineError::Input)?;
+        node.node
+            .validate_input(&input)
+            .map_err(EngineError::Input)?;
         let mut task = Task::new(&self.workflow_id, entry, input);
         task.subgraph_path = node.scope_path.iter().map(|s| s.to_string()).collect();
         Ok(task)
-    }
-
-    /// 按节点名排序的外部触发声明；只读取声明，不建立监听。
-    pub fn triggers(&self) -> Vec<(&str, Trigger)> {
-        let mut triggers: Vec<_> = self
-            .nodes
-            .iter()
-            .filter_map(|(name, entry)| entry.node.trigger().map(|t| (name.as_ref(), t)))
-            .collect();
-        triggers.sort_by(|left, right| left.0.cmp(right.0));
-        triggers
     }
 
     /// 执行建图时注册的节点实例，不触发上下文钩子。
