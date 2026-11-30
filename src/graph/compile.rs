@@ -33,10 +33,7 @@ impl<Ctx> Graph<Ctx> {
         // 反向邻接表：O(V + E) 替代全表扫描。
         let mut incoming_all: HashMap<&str, Vec<&str>> = HashMap::new();
         for edge in self.success_edges.iter().chain(&self.failure_edges) {
-            incoming_all
-                .entry(edge.dst())
-                .or_default()
-                .push(edge.src());
+            incoming_all.entry(edge.dst()).or_default().push(edge.src());
         }
 
         let mut join_rules = HashMap::new();

@@ -15,7 +15,10 @@ fn join_slot_merging_handles_set_append_and_optional_append_defaults() {
         &[json!({"prompt": "a"})],
     )
     .unwrap();
-    assert_eq!(acc, json!({"image": [{"prompt": "a"}], "optional_tags": []}));
+    assert_eq!(
+        acc,
+        json!({"image": [{"prompt": "a"}], "optional_tags": []})
+    );
 
     let acc = merge_join_slot(
         Some(acc),

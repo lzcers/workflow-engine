@@ -203,14 +203,9 @@ impl PgTaskRepo {
             .await?;
         let chain = Self::lock_settlement(&mut tx, task, rules).await?;
         let settled = settle_in_tx(&mut tx, task, outcome).await?;
-        let created_pending = enqueue_fanouts_and_advance(
-            &mut PgTx(&mut tx),
-            &settled,
-            successors,
-            rules,
-            chain,
-        )
-        .await?;
+        let created_pending =
+            enqueue_fanouts_and_advance(&mut PgTx(&mut tx), &settled, successors, rules, chain)
+                .await?;
         if created_pending {
             notify_workflow(&mut tx, &task.workflow_id).await?;
         }

@@ -150,7 +150,9 @@ impl<Ctx> Graph<Ctx> {
         }
 
         let success_topology = DiGraphMap::<_, ()>::from_edges(
-            self.success_edges.iter().map(|edge| (edge.src(), edge.dst())),
+            self.success_edges
+                .iter()
+                .map(|edge| (edge.src(), edge.dst())),
         );
         toposort(&success_topology, None).map_err(|_| GraphError::SuccessCycle)?;
 

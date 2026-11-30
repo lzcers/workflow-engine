@@ -44,15 +44,16 @@ pub(super) enum ExecutionOutcome<Ctx> {
 
 /// 指数退避（1s 起步，上限 60s）+ 75%~100% 轻量抖动防惊群。
 fn retry_delay(task_id: i64, attempt: i32) -> Duration {
-    let shift = u32::try_from(attempt.saturating_sub(1)).unwrap_or(0).min(16);
+    let shift = u32::try_from(attempt.saturating_sub(1))
+        .unwrap_or(0)
+        .min(16);
     let raw = RETRY_BASE_DELAY
         .saturating_mul(1u32 << shift)
         .min(RETRY_MAX_DELAY);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.subsec_nanos() as u64);
-    let mut z = (task_id as u64)
-        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    let mut z = (task_id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
         ^ (attempt as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)
         ^ nanos;
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
