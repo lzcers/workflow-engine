@@ -10,10 +10,7 @@ use crate::backend::{
     common::{BackendTx, enqueue_fanouts_and_advance},
 };
 use crate::error::StorageError;
-use crate::graph::{
-    Graph, MergeMode,
-    NodeKind::{Join, Normal},
-};
+use crate::graph::{Graph, MergeMode};
 use crate::task::{
     Dispatch, MAX_ATTEMPTS, SettlementRules, Successor, TaskStore, store::FanoutSource,
 };
@@ -209,7 +206,7 @@ async fn submitting_entries_allocates_independent_runs_and_persists_their_inputs
     };
     let workflow_id = "enqueue-runs";
     let pool = db.pool();
-    let graph = build_graph(workflow_id, &[("root", Normal, None)], &[]);
+    let graph = build_graph(workflow_id, &[("root", false, None)], &[]);
     let task = graph.task("root", json!({"input": 1})).unwrap();
     let database = crate::Database::from(pool.clone());
     let first = database.submit(task.clone()).await.unwrap();
@@ -238,8 +235,8 @@ async fn submitted_tasks_follow_workflow_and_claim_attempt() {
     let graph = build_graph(
         workflow_id,
         &[
-            ("analysis.entry", Normal, Some("analysis")),
-            ("finish", Normal, None),
+            ("analysis.entry", false, Some("analysis")),
+            ("finish", false, None),
         ],
         &[("analysis.entry", "finish")],
     );
@@ -315,9 +312,9 @@ async fn succeed_and_enqueue_settles_and_fans_out_atomically() {
     let graph = build_graph(
         workflow_id,
         &[
-            ("image_prompt", Normal, None),
-            ("finalize_node", Normal, None),
-            ("images.image_generate", Normal, Some("images")),
+            ("image_prompt", false, None),
+            ("finalize_node", false, None),
+            ("images.image_generate", false, Some("images")),
         ],
         &[
             ("image_prompt", "finalize_node"),
@@ -403,9 +400,9 @@ async fn normal_fanout_creates_each_input_independently() {
         let graph = build_graph(
             &workflow_id,
             &[
-                ("root", Normal, None),
-                ("image_generate", Normal, None),
-                ("images.image_generate", Normal, Some("images")),
+                ("root", false, None),
+                ("image_generate", false, None),
+                ("images.image_generate", false, Some("images")),
             ],
             &[
                 ("root", "image_generate"),
@@ -469,7 +466,7 @@ async fn join_merges_different_parents_and_waits_for_all_tasks() {
     let workflow_id = "join-parents";
     let graph = build_graph(
         workflow_id,
-        &[("source", Normal, None), ("collect", Join, None)],
+        &[("source", false, None), ("collect", true, None)],
         &[("source", "collect")],
     );
     let repo = PgTaskRepo::new(database.pool().clone());
@@ -539,12 +536,12 @@ async fn fail_and_enqueue_marks_superseded_or_failed_atomically() {
     let graph = build_graph(
         workflow_id,
         &[
-            ("commit_scene", Normal, None),
-            ("scene_proposal", Normal, None),
-            ("audio_generate", Normal, None),
-            ("audio_dependent", Normal, None),
-            ("audio_join", Join, None),
-            ("other_run", Join, None),
+            ("commit_scene", false, None),
+            ("scene_proposal", false, None),
+            ("audio_generate", false, None),
+            ("audio_dependent", false, None),
+            ("audio_join", true, None),
+            ("other_run", true, None),
         ],
         &[
             ("audio_generate", "audio_join"),
@@ -682,9 +679,9 @@ async fn releasing_a_claim_stays_in_its_workflow() {
     let Some(database) = connect_test().await else {
         return;
     };
-    let graph = build_graph("release_ours", &[("narration", Normal, None)], &[]);
+    let graph = build_graph("release_ours", &[("narration", false, None)], &[]);
     let repo = PgTaskRepo::new(database.pool().clone());
-    let other_graph = build_graph("release_other", &[("narration", Normal, None)], &[]);
+    let other_graph = build_graph("release_other", &[("narration", false, None)], &[]);
     let ours = seed(&repo, graph.as_ref(), "narration", None).await;
     let other = seed(&repo, other_graph.as_ref(), "narration", None).await;
     let our_claim = repo.claim_many("release_ours", 1).await.unwrap().remove(0);
@@ -753,9 +750,9 @@ async fn exhausted_claims_recover_through_atomic_failure_settlement() {
     let graph = build_graph(
         workflow_id,
         &[
-            ("source", Normal, None),
-            ("handle_failure", Normal, None),
-            ("invalid", Normal, None),
+            ("source", false, None),
+            ("handle_failure", false, None),
+            ("invalid", false, None),
         ],
         &[],
     );
@@ -832,7 +829,7 @@ async fn exhausted_claims_recover_through_atomic_failure_settlement() {
 
     let graph = build_graph(
         "zero-budget",
-        &[("source", Normal, None), ("dependent", Join, None)],
+        &[("source", false, None), ("dependent", true, None)],
         &[("source", "dependent")],
     );
     let input = TaskSeed::new("zero-budget", "source", json!({}));
@@ -917,7 +914,7 @@ async fn renewal_extends_the_live_claim_without_changing_its_generation() {
     };
     for previous_attempts in [0, MAX_ATTEMPTS] {
         let workflow_id = format!("renew-{previous_attempts}");
-        let graph = build_graph(&workflow_id, &[("root", Normal, None)], &[]);
+        let graph = build_graph(&workflow_id, &[("root", false, None)], &[]);
         let repo = PgTaskRepo::new(database.pool().clone());
         let task = TaskSeed::new(&workflow_id, "root", json!({}));
 
@@ -971,9 +968,9 @@ async fn expired_and_replaced_claims_cannot_write_or_release_a_new_owner() {
     let graph = build_graph(
         workflow_id,
         &[
-            ("root", Normal, None),
-            ("dependent", Join, None),
-            ("another", Normal, None),
+            ("root", false, None),
+            ("dependent", true, None),
+            ("another", false, None),
         ],
         &[("root", "dependent")],
     );
@@ -1062,7 +1059,7 @@ async fn tasks_without_joins_can_settle_independently_in_the_same_run() {
         return;
     };
     let workflow_id = "independent-settlement";
-    let graph = build_graph(workflow_id, &[("work", Normal, None)], &[]);
+    let graph = build_graph(workflow_id, &[("work", false, None)], &[]);
     let repo = PgTaskRepo::new(database.pool().clone());
     let first = seed(&repo, graph.as_ref(), "work", None).await;
     seed(&repo, graph.as_ref(), "work", Some(first.run_id)).await;
@@ -1104,9 +1101,9 @@ async fn stale_join_transitions_preserve_a_newer_claim_and_terminal_result() {
     let graph = build_graph(
         id,
         &[
-            ("source", Normal, None),
-            ("a", Join, None),
-            ("b", Join, None),
+            ("source", false, None),
+            ("a", true, None),
+            ("b", true, None),
         ],
         &[("source", "a"), ("source", "b")],
     );
@@ -1169,10 +1166,10 @@ async fn concurrent_first_fanins_merge_once_even_with_opposite_successor_order()
     let graph = build_graph(
         workflow_id,
         &[
-            ("left", Normal, None),
-            ("right", Normal, None),
-            ("join-a", Join, None),
-            ("join-b", Join, None),
+            ("left", false, None),
+            ("right", false, None),
+            ("join-a", true, None),
+            ("join-b", true, None),
         ],
         &[
             ("left", "join-a"),
@@ -1279,7 +1276,7 @@ async fn a_lease_that_expires_while_waiting_for_a_row_lock_cannot_be_used() {
     };
     for operation in 0..4 {
         let workflow_id = format!("lease-lock-wait-{operation}");
-        let graph = build_graph(&workflow_id, &[("root", Normal, None)], &[]);
+        let graph = build_graph(&workflow_id, &[("root", false, None)], &[]);
         let repo = PgTaskRepo::new(database.pool().clone());
         seed(&repo, graph.as_ref(), "root", None).await;
         let claim = repo.claim_many(&workflow_id, 1).await.unwrap().remove(0);
@@ -1331,12 +1328,12 @@ async fn scoped_fanout_joins_and_failures_stay_within_their_branch() {
     let graph = build_graph(
         workflow_id,
         &[
-            ("root", Normal, None),
-            ("analysis.entry", Normal, Some("analysis")),
-            ("analysis.left", Normal, Some("analysis")),
-            ("analysis.right", Normal, Some("analysis")),
-            ("analysis.join", Join, Some("analysis")),
-            ("analysis.report", Normal, Some("analysis")),
+            ("root", false, None),
+            ("analysis.entry", false, Some("analysis")),
+            ("analysis.left", false, Some("analysis")),
+            ("analysis.right", false, Some("analysis")),
+            ("analysis.join", true, Some("analysis")),
+            ("analysis.report", false, Some("analysis")),
         ],
         &[
             ("root", "analysis.entry"),

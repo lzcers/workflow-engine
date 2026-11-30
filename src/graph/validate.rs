@@ -6,8 +6,7 @@ use petgraph::{algo::toposort, graphmap::DiGraphMap};
 use serde_json::Value;
 
 use super::{
-    EdgeKind, EdgeMode, Graph, MergeMode, NodeKind, SubgraphDescription, qualified_parent,
-    subgraph_path,
+    EdgeKind, EdgeMode, Graph, MergeMode, SubgraphDescription, qualified_parent, subgraph_path,
 };
 use crate::{error::GraphError, node::TypeFingerprint};
 
@@ -175,7 +174,7 @@ impl<Ctx> Graph<Ctx> {
                 (
                     id.as_ref(),
                     entry.scope_path.last().map(AsRef::as_ref),
-                    entry.kind() == NodeKind::Join,
+                    entry.slots.is_some(),
                 )
             })
             .collect();

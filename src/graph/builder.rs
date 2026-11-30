@@ -71,6 +71,27 @@ impl<Ctx: Send> GraphBuilder<Ctx> {
         self.register_node(name.into(), node, title, description, None)
     }
 
+    fn register_node<N: Node<Ctx> + 'static>(
+        mut self,
+        name: Arc<str>,
+        node: N,
+        title: impl Into<String>,
+        description: impl Into<String>,
+        subgraph_id: Option<&str>,
+    ) -> (Self, NodeKey<Ctx, N>) {
+        self.nodes.push((
+            name.clone(),
+            GraphNode {
+                slots: node.slots(),
+                node: Box::new(node),
+                title: title.into(),
+                description: description.into(),
+                scope_path: subgraph_path(subgraph_id).map(Arc::from).collect(),
+            },
+        ));
+        (self, NodeKey::new(name))
+    }
+
     /// 声明子图。完整点路径决定父级，例如 `batch.analysis` 的父级为 `batch`。
     pub fn subgraph(self, id: impl Into<String>, title: impl Into<String>) -> Self {
         self.subgraph_with(id, title, "")
@@ -106,27 +127,6 @@ impl<Ctx: Send> GraphBuilder<Ctx> {
     ) -> (Self, NodeKey<Ctx, N>) {
         let name = format!("{subgraph_id}.{}", local_name.as_ref());
         self.register_node(name.into(), node, title, description, Some(subgraph_id))
-    }
-
-    fn register_node<N: Node<Ctx> + 'static>(
-        mut self,
-        name: Arc<str>,
-        node: N,
-        title: impl Into<String>,
-        description: impl Into<String>,
-        subgraph_id: Option<&str>,
-    ) -> (Self, NodeKey<Ctx, N>) {
-        self.nodes.push((
-            name.clone(),
-            GraphNode {
-                slots: node.slots(),
-                node: Box::new(node),
-                title: title.into(),
-                description: description.into(),
-                scope_path: subgraph_path(subgraph_id).map(Arc::from).collect(),
-            },
-        ));
-        (self, NodeKey::new(name))
     }
 
     /// 追加一条成功边或失败边（统一入口，按 `EdgeKind` 归类）。

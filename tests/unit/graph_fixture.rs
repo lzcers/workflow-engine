@@ -10,7 +10,7 @@ use serde_json::Value;
 
 use crate::{
     Edge, Graph, JoinInput, Node, NodeError,
-    graph::{JoinSlot, MergeMode, NodeKind, SlotSpec},
+    graph::{JoinSlot, MergeMode, SlotSpec},
 };
 
 #[derive(Serialize, Deserialize)]
@@ -53,14 +53,14 @@ pub fn slot_key(source: &'static str) -> &'static str {
 
 pub fn graph(
     workflow_id: &str,
-    nodes: &[(&'static str, NodeKind, Option<&str>)],
+    nodes: &[(&'static str, bool, Option<&str>)],
     edges: &[(&'static str, &'static str)],
 ) -> Arc<Graph<()>> {
     let mut builder = Graph::builder(workflow_id, workflow_id, ());
     let mut subgraphs = BTreeSet::new();
     let mut join_targets: HashMap<&'static str, Vec<&'static str>> = HashMap::new();
-    for &(name, kind, subgraph) in nodes {
-        if kind == NodeKind::Join {
+    for &(name, is_join, subgraph) in nodes {
+        if is_join {
             join_targets.insert(name, Vec::new());
         }
         let mut current = subgraph;
@@ -115,15 +115,14 @@ pub fn graph(
 
 #[test]
 fn affected_join_depths_include_root_and_deduplicate_siblings() {
-    use NodeKind::{Join, Normal};
     let graph = graph(
         "depths",
         &[
-            ("start", Normal, None),
-            ("root_join", Join, None),
-            ("group.producer", Normal, Some("group")),
-            ("group.first", Join, Some("group")),
-            ("group.second", Join, Some("group")),
+            ("start", false, None),
+            ("root_join", true, None),
+            ("group.producer", false, Some("group")),
+            ("group.first", true, Some("group")),
+            ("group.second", true, Some("group")),
         ],
         &[
             ("start", "root_join"),

@@ -4,7 +4,7 @@ use std::any::Any;
 
 use serde_json::Value;
 
-use super::{Graph, GraphDescription, NodeKind, Trigger};
+use super::{Graph, GraphDescription, Trigger};
 use crate::{error::EngineError, task::Task};
 
 /// 工作流持有的原始图接口，可通过 [`crate::Workflow::graph`] 访问。
@@ -18,8 +18,8 @@ pub trait ErasedGraph: Any + Send + Sync {
     /// 描述图的节点、边、子图和触发声明。
     fn describe(&self) -> GraphDescription;
 
-    /// 节点执行类型；节点不存在时返回 None。
-    fn node_kind(&self, name: &str) -> Option<NodeKind>;
+    /// 节点是否按槽位汇聚输入。节点不存在时返回 None。
+    fn is_join(&self, name: &str) -> Option<bool>;
 
     /// 节点所属子图作用域路径；不存在为 None，根节点为 Some([])。
     fn subgraph_path(&self, name: &str) -> Option<Vec<String>>;
@@ -47,8 +47,8 @@ impl<Ctx: Send + Sync + 'static> ErasedGraph for Graph<Ctx> {
         Graph::describe(self)
     }
 
-    fn node_kind(&self, name: &str) -> Option<NodeKind> {
-        Graph::node_kind(self, name)
+    fn is_join(&self, name: &str) -> Option<bool> {
+        Graph::is_join(self, name)
     }
 
     fn subgraph_path(&self, name: &str) -> Option<Vec<String>> {

@@ -26,16 +26,6 @@ pub struct Trigger {
     pub config: Value,
 }
 
-/// 节点在图中的执行类型（与 [`crate::graph::EdgeKind`] 对称）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum NodeKind {
-    /// 普通节点：无需等齐前驱，fan-in 任一前驱成功即触发。
-    Normal,
-    /// JOIN 汇聚节点：按槽位和作用域收集来源并等待上游终结。
-    Join,
-}
-
 /// 业务节点接口：所有方法均以 `&self` 保持对称。
 pub trait Node<Ctx>: Send + Sync {
     /// 任务输入类型，对应 DB `task.input`。

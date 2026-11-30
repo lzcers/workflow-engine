@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use tokio::sync::{Notify, Semaphore, mpsc};
 use workflow_engine::{
     Engine, EngineError, Graph, Node, NodeContext, NodeError, TaskRecord, TaskStatus, Trigger,
-    WorkerOptions, graph::NodeKind,
+    WorkerOptions,
 };
 
 #[derive(Default)]
@@ -242,8 +242,8 @@ async fn workflows_with_different_contexts_execute_on_submit_independently() {
     assert_eq!(first.graph().workflow_id(), "first");
     assert_eq!(first.graph().title(), "First");
     assert_eq!(first.graph().describe(), first_description);
-    assert_eq!(first.graph().node_kind("start"), Some(NodeKind::Normal));
-    assert_eq!(first.graph().node_kind("missing"), None);
+    assert_eq!(first.graph().is_join("start"), Some(false));
+    assert_eq!(first.graph().is_join("missing"), None);
     let first_graph = first.graph_as::<Context>().expect("original context type");
     assert_eq!(first_graph.describe(), first_description);
     assert!(first_graph.context().completed.is_some());

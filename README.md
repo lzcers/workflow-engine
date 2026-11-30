@@ -14,7 +14,7 @@
 
 | 模块 | 职责 |
 | --- | --- |
-| [`graph`](src/graph) | `Graph`、`GraphBuilder`、节点 `Node`/`NodeKind`、上下文 `NodeContext`、`JoinNode`、统一流式边 `Edge` 与图描述 |
+| [`graph`](src/graph) | `Graph`、`GraphBuilder`、节点 `Node`、上下文 `NodeContext`、`JoinNode`、统一流式边 `Edge` 与图描述 |
 | [`engine`](src/engine.rs) | `Engine` 初始化共享存储与共享唤醒中枢（`WakeHub` / PG `LISTEN/NOTIFY`），暴露 `database()` 及 `make` / `make_with` |
 | [`workflow`](src/workflow.rs) | 单图 `Workflow` 入口预检提交（`submit` / `prepare_task`）、`shutdown()` 优雅停机与 `WorkerOptions` |
 | [`task`](src/task) | 任务输入 `Task`、快照 `TaskRecord`、状态 `TaskStatus` 与运行句柄 `RunHandle` |
@@ -57,7 +57,7 @@ JOIN 收集失败时，worker 会调用 `NodeContext::on_error`。回调可以�
 
 ## 外部事件触发与数据库
 
-- 任何实现 `Node` 的节点均可通过 `fn trigger(&self) -> Option<Trigger>` 声明外部触发配置（与 `NodeKind` 及上游入边正交）。事件到达后调用 `workflow.submit(node_id, payload)` 或 `Database::in_transaction(&mut tx).submit(workflow.prepare_task(node_id, payload)?)`。
+- 任何实现 `Node` 的节点均可通过 `fn trigger(&self) -> Option<Trigger>` 声明外部触发配置，包括有上游入边的节点和 JOIN 节点。事件到达后调用 `workflow.submit(node_id, payload)` 或 `Database::in_transaction(&mut tx).submit(workflow.prepare_task(node_id, payload)?)`。
 - 引擎仅维护 2 张表：`tasks` 与 `scopes`（见 [`migrations/pgsql/0001_workflow_tasks.sql`](migrations/pgsql/0001_workflow_tasks.sql) 与 [`migrations/sqlite/0001_workflow_tasks.sql`](migrations/sqlite/0001_workflow_tasks.sql)）。
 - 认领索引 `idx_tasks_claim(workflow_id, task_id) WHERE status IN ('pending', 'running')` 仅索引活跃行并原生按 `task_id` 有序；SQLite 写事务统一 `BEGIN IMMEDIATE`，时间列直接比较定长 UTC 文本（无 `julianday` 包装）。
 - 扇出任务与独立作用域在 PG 使用 `UNNEST`、在 SQLite 使用分块多行 `VALUES` 批量写入；PG 结算按受影响 JOIN 的作用域深度做严格升序 `pg_advisory_xact_lock`（无受影响 JOIN 时免 advisory lock）。

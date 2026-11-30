@@ -11,10 +11,9 @@ use crate::backend::{
     sqlite::migrate,
 };
 use crate::error::StorageError;
-use crate::graph::{Graph, MergeMode, NodeKind};
+use crate::graph::{Graph, MergeMode};
 use crate::task::{Dispatch, MAX_ATTEMPTS, Successor, TaskStore, store::FanoutSource};
 use crate::{TaskRecord, TaskStatus};
-use NodeKind::{Join, Normal};
 
 impl SqliteTaskRepo {
     pub(crate) async fn list_all(
@@ -139,7 +138,7 @@ impl SqliteTaskRepo {
 
 async fn memory_repo(
     workflow_id: &str,
-    nodes: &[(&'static str, NodeKind, Option<&str>)],
+    nodes: &[(&'static str, bool, Option<&str>)],
     edges: &[(&'static str, &'static str)],
 ) -> (SqlitePool, SqliteTaskRepo, Arc<Graph<()>>) {
     let pool = SqlitePoolOptions::new()
@@ -165,7 +164,7 @@ async fn get(repo: &SqliteTaskRepo, task: &TaskRecord) -> TaskRecord {
 
 #[tokio::test]
 async fn migration_is_idempotent_and_task_values_round_trip() {
-    let (pool, repo, graph) = memory_repo("workflow", &[("root", Normal, None)], &[]).await;
+    let (pool, repo, graph) = memory_repo("workflow", &[("root", false, None)], &[]).await;
     let input = json!({"text": "工作流 'quoted'", "nested": [null, true, {"n": 3}]});
     let run = repo
         .enqueue(graph.task("root", input.clone()).unwrap())
@@ -190,10 +189,10 @@ async fn settlement_promotes_a_waiting_join_when_the_last_source_emits_no_succes
     let (_, repo, declared) = memory_repo(
         "deps",
         &[
-            ("root", Normal, None),
-            ("child", Join, None),
-            ("missing_dependency", Join, None),
-            ("absent", Normal, None),
+            ("root", false, None),
+            ("child", true, None),
+            ("missing_dependency", true, None),
+            ("absent", false, None),
         ],
         &[("root", "child"), ("absent", "missing_dependency")],
     )
@@ -285,7 +284,7 @@ async fn settlement_promotes_a_waiting_join_when_the_last_source_emits_no_succes
 async fn exhausted_tasks_are_claimed_for_fenced_final_failure_settlement() {
     let (pool, repo, declared) = memory_repo(
         "retry",
-        &[("root", Normal, None), ("child", Join, None)],
+        &[("root", false, None), ("child", true, None)],
         &[("root", "child")],
     )
     .await;
@@ -380,7 +379,7 @@ async fn exhausted_tasks_are_claimed_for_fenced_final_failure_settlement() {
     assert_eq!(get(&repo, &child).await.status, TaskStatus::Failed);
     assert!(repo.claim_many("retry", 1).await.unwrap().is_empty());
 
-    let declared = make_graph("zero", &[("root", Normal, None)], &[]);
+    let declared = make_graph("zero", &[("root", false, None)], &[]);
     let graph = declared.as_ref();
     let zero = new_task("zero", "root");
     let zero = repo.seed_task(graph, &zero).await.unwrap();
@@ -410,9 +409,9 @@ async fn join_merges_across_parents_and_waits_for_all_predecessors() {
     let (_, repo, declared) = memory_repo(
         "join",
         &[
-            ("image", Normal, None),
-            ("text", Normal, None),
-            ("collect", Join, None),
+            ("image", false, None),
+            ("text", false, None),
+            ("collect", true, None),
         ],
         &[("image", "collect"), ("text", "collect")],
     )
@@ -542,7 +541,7 @@ async fn join_merges_across_parents_and_waits_for_all_predecessors() {
 async fn fanin_accumulates_join_inputs_and_isolates_numbered_runs() {
     let (pool, repo, declared) = memory_repo(
         "fanin",
-        &[("image", Normal, None), ("collect", Join, None)],
+        &[("image", false, None), ("collect", true, None)],
         &[("image", "collect")],
     )
     .await;
@@ -596,10 +595,10 @@ async fn success_and_all_fanouts_commit_or_roll_back_together() {
     let (pool, repo, declared) = memory_repo(
         "atomic_success",
         &[
-            ("root", Normal, None),
-            ("child", Normal, None),
-            ("analysis.child", Normal, Some("analysis")),
-            ("invalid", Normal, None),
+            ("root", false, None),
+            ("child", false, None),
+            ("analysis.child", false, Some("analysis")),
+            ("invalid", false, None),
         ],
         &[],
     )
@@ -700,10 +699,10 @@ async fn failure_and_recovery_fanouts_are_atomic_and_do_not_depend_on_failed_par
     let (pool, repo, declared) = memory_repo(
         "atomic_failure",
         &[
-            ("analysis.root", Normal, Some("analysis")),
-            ("analysis.recovery", Join, Some("analysis")),
-            ("analysis.success", Normal, Some("analysis")),
-            ("invalid", Normal, None),
+            ("analysis.root", false, Some("analysis")),
+            ("analysis.recovery", true, Some("analysis")),
+            ("analysis.success", false, Some("analysis")),
+            ("invalid", false, None),
         ],
         &[("analysis.success", "analysis.recovery")],
     )
@@ -795,7 +794,7 @@ async fn failure_and_recovery_fanouts_are_atomic_and_do_not_depend_on_failed_par
 
 #[tokio::test]
 async fn failure_fanout_to_the_same_name_creates_a_fresh_task() {
-    let (_, repo, declared) = memory_repo("same_name", &[("retry", Normal, None)], &[]).await;
+    let (_, repo, declared) = memory_repo("same_name", &[("retry", false, None)], &[]).await;
     let graph = declared.as_ref();
     repo.seed_task(graph, &new_task("same_name", "retry"))
         .await
@@ -820,13 +819,13 @@ async fn failure_fanout_to_the_same_name_creates_a_fresh_task() {
 
 #[tokio::test]
 async fn release_and_settlement_stay_in_their_workflow() {
-    let (pool, repo, declared) = memory_repo("ours", &[("root", Normal, None)], &[]).await;
+    let (pool, repo, declared) = memory_repo("ours", &[("root", false, None)], &[]).await;
     let graph = declared.as_ref();
     let ours = repo
         .seed_task(graph, &new_task("ours", "root"))
         .await
         .unwrap();
-    let other_graph = make_graph("theirs", &[("root", Normal, None)], &[]);
+    let other_graph = make_graph("theirs", &[("root", false, None)], &[]);
     let theirs = repo
         .seed_task(other_graph.as_ref(), &new_task("theirs", "root"))
         .await
@@ -879,10 +878,10 @@ async fn failed_predecessors_queue_failures_for_existing_and_late_joins() {
     let (pool, repo, declared) = memory_repo(
         "cascade",
         &[
-            ("root", Normal, None),
-            ("child", Normal, None),
-            ("join", Join, None),
-            ("late_join", Join, None),
+            ("root", false, None),
+            ("child", false, None),
+            ("join", true, None),
+            ("late_join", true, None),
         ],
         &[("root", "join"), ("root", "late_join")],
     )
@@ -919,7 +918,7 @@ async fn failed_predecessors_queue_failures_for_existing_and_late_joins() {
         )
         .await
         .unwrap();
-    let other_graph = make_graph("other", &[("root", Normal, None)], &[]);
+    let other_graph = make_graph("other", &[("root", false, None)], &[]);
     let unrelated = repo
         .seed_task(other_graph.as_ref(), &new_task("other", "root"))
         .await
@@ -999,10 +998,10 @@ async fn cascade_matches_runs_only_for_join_predecessors() {
         let (_, repo, declared) = memory_repo(
             "cascade_runs",
             &[
-                ("root", Normal, None),
-                ("child", Normal, None),
-                ("completed", Normal, None),
-                ("join", Join, None),
+                ("root", false, None),
+                ("child", false, None),
+                ("completed", false, None),
+                ("join", true, None),
             ],
             &[("root", "join")],
         )
@@ -1039,7 +1038,7 @@ async fn cascade_matches_runs_only_for_join_predecessors() {
         let mut other_workflow = new_task("other", "child");
         other_workflow.run_id = Some(source_run);
         other_workflow.parent_task_ids = vec![root.task_id];
-        let other_graph = make_graph("other", &[("child", Normal, None)], &[]);
+        let other_graph = make_graph("other", &[("child", false, None)], &[]);
         let other_workflow = repo
             .seed_task(other_graph.as_ref(), &other_workflow)
             .await
@@ -1098,7 +1097,7 @@ async fn renewal_extends_the_live_claim_without_changing_its_generation() {
         let workflow_id = format!("renew-{previous_attempts}");
         let (pool, repo, declared) = memory_repo(
             &workflow_id,
-            &[("analysis.root", Normal, Some("analysis"))],
+            &[("analysis.root", false, Some("analysis"))],
             &[],
         )
         .await;
@@ -1148,9 +1147,9 @@ async fn stale_claims_cannot_mutate_a_reclaimed_task_or_create_successors() {
     let (pool, repo, declared) = memory_repo(
         "fencing",
         &[
-            ("root", Normal, None),
-            ("child", Normal, None),
-            ("forbidden", Normal, None),
+            ("root", false, None),
+            ("child", false, None),
+            ("forbidden", false, None),
         ],
         &[],
     )
@@ -1212,8 +1211,8 @@ async fn stale_claims_cannot_mutate_a_reclaimed_task_or_create_successors() {
 async fn transactional_submit_and_reclaim_within_a_workflow() {
     let id = "published";
     let nodes = [
-        ("analysis.entry", Normal, Some("analysis")),
-        ("finish", Normal, None),
+        ("analysis.entry", false, Some("analysis")),
+        ("finish", false, None),
     ];
     let edges = [("analysis.entry", "finish")];
     let pool = SqlitePoolOptions::new()
@@ -1309,7 +1308,7 @@ async fn transactional_submit_and_reclaim_within_a_workflow() {
 
 #[tokio::test]
 async fn lease_expiry_rejects_settlement_even_without_takeover() {
-    let (pool, repo, declared) = memory_repo("expiry", &[("root", Normal, None)], &[]).await;
+    let (pool, repo, declared) = memory_repo("expiry", &[("root", false, None)], &[]).await;
     let graph = declared.as_ref();
     repo.seed_task(graph, &new_task("expiry", "root"))
         .await
@@ -1347,7 +1346,7 @@ async fn lease_expiry_rejects_settlement_even_without_takeover() {
 async fn releasing_a_claim_only_releases_the_selected_task() {
     let (_, repo, declared) = memory_repo(
         "worker-release",
-        &[("first", Normal, None), ("second", Normal, None)],
+        &[("first", false, None), ("second", false, None)],
         &[],
     )
     .await;
@@ -1419,7 +1418,7 @@ async fn separate_pools_claim_without_duplicates_and_persist_after_reopening() {
     let pool_b = file.connect().await;
     let declared = make_graph(
         "concurrent",
-        &[("worker", Normal, None), ("after_reopen", Normal, None)],
+        &[("worker", false, None), ("after_reopen", false, None)],
         &[],
     );
     let graph = declared.as_ref();
@@ -1467,7 +1466,7 @@ async fn separate_pools_claim_without_duplicates_and_persist_after_reopening() {
 
     let fanin_graph = make_graph(
         "concurrent_fanin",
-        &[("worker", Normal, None), ("collect", Join, None)],
+        &[("worker", false, None), ("collect", true, None)],
         &[("worker", "collect")],
     );
     for n in 1..=4 {

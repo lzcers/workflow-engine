@@ -19,8 +19,8 @@ use crate::{
 pub use crate::edge::{Edge, EdgeError, EdgeKind, EdgeMode, Failed};
 pub use crate::error::GraphError;
 pub use crate::node::{
-    JoinInput, JoinNode, JoinSlot, MergeMode, Node, NodeContext, NodeError, NodeKey, NodeKind,
-    SlotSpec, Trigger,
+    JoinInput, JoinNode, JoinSlot, MergeMode, Node, NodeContext, NodeError, NodeKey, SlotSpec,
+    Trigger,
 };
 pub use builder::GraphBuilder;
 pub use description::{EdgeDescription, GraphDescription, NodeDescription, SubgraphDescription};
@@ -33,16 +33,6 @@ struct GraphNode<Ctx> {
     title: String,
     description: String,
     scope_path: Arc<[Arc<str>]>,
-}
-
-impl<Ctx> GraphNode<Ctx> {
-    fn kind(&self) -> NodeKind {
-        if self.slots.is_some() {
-            NodeKind::Join
-        } else {
-            NodeKind::Normal
-        }
-    }
 }
 
 /// 图引擎：节点注册表 + 按源节点索引的成功/失败边集合。
@@ -96,8 +86,9 @@ impl<Ctx> Graph<Ctx> {
         &self.context
     }
 
-    pub fn node_kind(&self, name: &str) -> Option<NodeKind> {
-        self.nodes.get(name).map(GraphNode::kind)
+    /// 节点是否按槽位汇聚输入。节点不存在时返回 None。
+    pub fn is_join(&self, name: &str) -> Option<bool> {
+        self.nodes.get(name).map(|entry| entry.slots.is_some())
     }
 
     /// 入口提交前的强类型输入预校验（直接借用 `&Value`，零额外克隆）。

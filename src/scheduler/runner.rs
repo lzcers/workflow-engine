@@ -226,7 +226,7 @@ where
     let planned = catch_unwind(AssertUnwindSafe(|| {
         // JOIN 收集失败时，已收到的字段可能无法构成失败边要求的完整输入。
         if task.error.is_some()
-            && graph.node_kind(&task.name) == Some(crate::node::NodeKind::Join)
+            && graph.is_join(&task.name) == Some(true)
             && graph.validate_input(&task.name, &task.input).is_err()
         {
             return Ok(Vec::new());

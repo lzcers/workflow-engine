@@ -2,9 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{
-    Edge, EdgeKind, EdgeMode, Graph, GraphError, NodeKind, Trigger, validate::validate_subgraphs,
-};
+use super::{Edge, EdgeKind, EdgeMode, Graph, GraphError, Trigger, validate::validate_subgraphs};
 
 /// 已构建执行图的可序列化拓扑。节点按 ID 排序，边按成功/失败及各自注册顺序输出。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -23,7 +21,7 @@ pub struct NodeDescription {
     pub id: String,
     pub title: String,
     pub description: String,
-    pub kind: NodeKind,
+    pub is_join: bool,
     pub subgraph_id: Option<String>,
     /// 外部触发声明（与入边正交）；无触发器时为 None。
     pub trigger: Option<Trigger>,
@@ -66,7 +64,7 @@ impl<Ctx> Graph<Ctx> {
                 id: id.to_string(),
                 title: entry.title.clone(),
                 description: entry.description.clone(),
-                kind: entry.kind(),
+                is_join: entry.slots.is_some(),
                 trigger: entry.node.trigger(),
                 subgraph_id: entry.scope_path.last().map(|id| id.to_string()),
                 input_type: entry.node.in_type().name().to_owned(),
@@ -119,13 +117,10 @@ fn describe_edge(index: usize, edge: &Edge) -> EdgeDescription {
 impl GraphDescription {
     /// 校验静态归属以及隔离边（`->!` / `->+`）的子图边界。
     pub fn validate_subgraphs(&self) -> Result<(), GraphError> {
-        let nodes = self.nodes.iter().map(|node| {
-            (
-                node.id.as_str(),
-                node.subgraph_id.as_deref(),
-                node.kind == NodeKind::Join,
-            )
-        });
+        let nodes = self
+            .nodes
+            .iter()
+            .map(|node| (node.id.as_str(), node.subgraph_id.as_deref(), node.is_join));
         let edges = self
             .edges
             .iter()

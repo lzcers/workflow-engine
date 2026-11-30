@@ -28,9 +28,7 @@ pub mod workflow;
 pub use database::{Database, DatabasePool};
 pub use engine::Engine;
 pub use error::{EngineError, GraphError, StorageError};
-pub use graph::{
-    Edge, Failed, Graph, JoinInput, JoinNode, Node, NodeContext, NodeError, NodeKind, Trigger,
-};
+pub use graph::{Edge, Failed, Graph, JoinInput, JoinNode, Node, NodeContext, NodeError, Trigger};
 pub use task::{RunHandle, Task, TaskRecord, TaskStatus};
 pub use workflow::{WorkerOptions, Workflow};
 pub use workflow_engine_macros::JoinInput;

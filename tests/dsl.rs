@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use workflow_engine::{
     Edge, Graph, GraphError, JoinInput, JoinNode, Node, NodeError, Trigger,
-    graph::{EdgeMode, MergeMode, NodeKind},
+    graph::{EdgeMode, MergeMode},
     task::Dispatch,
     workflow,
 };
@@ -192,7 +192,7 @@ fn triggers_are_discovered_and_orthogonal_to_incoming_edges() {
     let description = graph.describe();
     assert_eq!(description.nodes[0].id, "a_payment");
     assert_eq!(description.nodes[0].title, "支付回调");
-    assert_eq!(description.nodes[0].kind, NodeKind::Normal);
+    assert!(!description.nodes[0].is_join);
     assert_eq!(description.nodes[0].trigger.as_ref(), Some(&triggers[0].1));
     assert_eq!(description.nodes[1].id, "process");
     assert!(description.nodes[1].trigger.is_none());
