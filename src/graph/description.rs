@@ -68,7 +68,7 @@ impl<Ctx> Graph<Ctx> {
                 description: entry.description.clone(),
                 kind: entry.kind(),
                 trigger: entry.node.trigger(),
-                subgraph_id: entry.subgraph_id.clone(),
+                subgraph_id: entry.scope_path.last().map(|id| id.to_string()),
                 input_type: entry.node.in_type().name().to_owned(),
                 output_type: entry.node.out_type().name().to_owned(),
             })

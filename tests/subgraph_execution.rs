@@ -730,15 +730,20 @@ impl Node<Context> for FailOnNegative {
 
 type MaybeCount = Option<u32>;
 
+fn default_optional_count() -> MaybeCount {
+    Some(7)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JoinInput)]
 struct FallbackAndOptionalJoin {
     base: i32,
     fallback_branch: String,
+    #[serde(default = "default_optional_count")]
     optional_branch: Option<u32>,
     #[join(optional)]
     aliased_branch: MaybeCount,
     #[join(optional)]
-    #[serde(default)]
+    #[serde(default = "default_optional_count")]
     defaulted_alias: MaybeCount,
     #[join(optional)]
     #[serde(default)]
@@ -758,6 +763,7 @@ async fn retry_and_recovery_join(url: &str) {
             start => pass::<i32>(),
             flaky => FailOnNegative,
             maybe => pass::<u32>(),
+            explicit_none => pass::<MaybeCount>(),
             pos_branch => pass::<i32>(),
             neg_branch => pass::<i32>(),
             joined => JoinNode::<FallbackAndOptionalJoin>::new(),
@@ -768,11 +774,12 @@ async fn retry_and_recovery_join(url: &str) {
             start -> flaky,
             flaky -> joined::fallback_branch |> |v| format!("ok:{v}"),
             flaky -> joined::fallback_branch on_error |> |e| format!("degraded:{}", e.error),
-            // Option<i32> 槽位天然可选，边上无需重复声明 optional。
             start -> maybe when(|v| *v > 0) |> |v| u32::try_from(v).unwrap(),
-            maybe -> joined::optional_branch,
+            maybe -> explicit_none |> |_| None,
+            explicit_none -> joined::optional_branch,
+            explicit_none -> joined::defaulted_alias,
+            start -> joined::aliased_branch when(|v| *v < 0) |> |_| None,
             maybe -> joined::aliased_branch,
-            maybe -> joined::defaulted_alias,
             maybe -> joined::count,
             // XOR-Merge：两条互斥条件分支汇入同一个必填槽 xor_result: String。
             start -> pos_branch when(|v| *v >= 0),
@@ -785,7 +792,7 @@ async fn retry_and_recovery_join(url: &str) {
     .unwrap();
     let workflow = engine.make(graph);
 
-    // 1) Negative input: flaky fails -> on_error fallback; maybe skipped -> None; neg_branch fills xor_result.
+    // Skipping the optional source leaves its two defaulted fields absent.
     workflow.submit("start", -1).await.unwrap();
     let first = tokio::time::timeout(Duration::from_secs(8), async {
         loop {
@@ -802,15 +809,15 @@ async fn retry_and_recovery_join(url: &str) {
         FallbackAndOptionalJoin {
             base: -1,
             fallback_branch: "degraded:negative input".into(),
-            optional_branch: None,
+            optional_branch: Some(7),
             aliased_branch: None,
-            defaulted_alias: None,
+            defaulted_alias: Some(7),
             count: 0,
             xor_result: "neg:-1".into(),
         }
     );
 
-    // 2) Positive input: flaky succeeds, optional maybe runs, pos_branch fills xor_result.
+    // Explicit None contributes JSON null to both defaulted fields.
     workflow.submit("start", 2).await.unwrap();
     let second = tokio::time::timeout(Duration::from_secs(8), async {
         loop {
@@ -827,9 +834,9 @@ async fn retry_and_recovery_join(url: &str) {
         FallbackAndOptionalJoin {
             base: 2,
             fallback_branch: "ok:20".into(),
-            optional_branch: Some(2),
+            optional_branch: None,
             aliased_branch: Some(2),
-            defaulted_alias: Some(2),
+            defaulted_alias: None,
             count: 2,
             xor_result: "pos:2".into(),
         }

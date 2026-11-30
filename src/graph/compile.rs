@@ -1,23 +1,16 @@
-//! 图编译期预计算：子图作用域路径、O(出度) 邻接索引与静态 JOIN 结算规则。
+//! 图编译期预计算：出边邻接索引与静态 JOIN 结算规则。
 
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
 };
 
-use super::{Graph, MergeMode, SlotSpec, subgraph_path};
-use crate::task::{JoinExternalEntry, JoinRule, SettlementRules};
+use super::{Graph, MergeMode, SlotSpec};
+use crate::task::{JoinRule, SettlementRules};
 
 impl<Ctx> Graph<Ctx> {
-    /// 校验通过后预计算作用域路径、邻接索引与静态结算规则。
+    /// 校验通过后构建邻接索引与静态结算规则。
     pub(super) fn finalize(&mut self) {
-        for entry in self.nodes.values_mut() {
-            let path: Vec<Arc<str>> = subgraph_path(entry.subgraph_id.as_deref())
-                .map(Arc::from)
-                .collect();
-            entry.scope_path = Arc::from(path);
-        }
-
         self.success_adj.clear();
         for (idx, edge) in self.success_edges.iter().enumerate() {
             self.success_adj
@@ -90,31 +83,8 @@ impl<Ctx> Graph<Ctx> {
             .map(|spec| spec.key.to_owned())
             .collect();
 
-        // 识别所有跨边界进入本 JOIN 的直接前驱（包含成功边与失败边），记录公共前缀深度。
-        let direct = incoming_all.get(dst).map(Vec::as_slice).unwrap_or(&[]);
-        let mut ext_seen: HashMap<&str, usize> = HashMap::new();
-        for &src in direct {
-            let src_scope = &self.nodes[src].scope_path;
-            if !src_scope.starts_with(target_scope) {
-                let depth = src_scope
-                    .iter()
-                    .zip(target_scope)
-                    .take_while(|(a, b)| a == b)
-                    .count();
-                ext_seen.insert(src, depth);
-            }
-        }
-        let mut external_entries: Vec<JoinExternalEntry> = ext_seen
-            .into_iter()
-            .map(|(name, entry_depth)| JoinExternalEntry {
-                name: name.to_owned(),
-                entry_depth,
-            })
-            .collect();
-        external_entries.sort_by(|a, b| a.name.cmp(&b.name));
-
         // 离开目标子图后再进入会创建新实例；沿这样的路径无法向当前 JOIN 贡献。
-        let mut stack = direct.to_vec();
+        let mut stack = incoming_all.get(dst).cloned().unwrap_or_default();
         let mut seen: HashSet<&str> = HashSet::new();
         while let Some(node) = stack.pop() {
             if node == dst
@@ -133,7 +103,6 @@ impl<Ctx> Graph<Ctx> {
         JoinRule {
             required_slots,
             optional_append_slots,
-            external_entries,
             local_upstreams,
         }
     }

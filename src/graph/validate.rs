@@ -174,7 +174,7 @@ impl<Ctx> Graph<Ctx> {
             .map(|(id, entry)| {
                 (
                     id.as_ref(),
-                    entry.subgraph_id.as_deref(),
+                    entry.scope_path.last().map(AsRef::as_ref),
                     entry.kind() == NodeKind::Join,
                 )
             })

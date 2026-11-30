@@ -4,7 +4,7 @@ use std::{collections::HashMap, sync::Arc};
 
 use super::super::edge::{Edge, EdgeKind};
 use super::super::node::{Node, NodeKey};
-use super::{Graph, GraphNode, SubgraphDescription, qualified_parent};
+use super::{Graph, GraphNode, SubgraphDescription, qualified_parent, subgraph_path};
 use crate::error::GraphError;
 
 /// 图构建器：注册节点、子图与统一边，组装并静态校验。
@@ -112,8 +112,7 @@ impl<Ctx: Send> GraphBuilder<Ctx> {
                 node: Box::new(node),
                 title: title.into(),
                 description: description.into(),
-                subgraph_id: subgraph_id.map(str::to_owned),
-                scope_path: Arc::from([]),
+                scope_path: subgraph_path(subgraph_id).map(Arc::from).collect(),
             },
         ));
         (self, NodeKey::new(name))

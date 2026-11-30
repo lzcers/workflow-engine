@@ -32,7 +32,6 @@ struct GraphNode<Ctx> {
     slots: Option<Vec<SlotSpec>>,
     title: String,
     description: String,
-    subgraph_id: Option<String>,
     scope_path: Arc<[Arc<str>]>,
 }
 
@@ -64,7 +63,7 @@ fn qualified_parent(id: &str) -> Option<&str> {
     id.rsplit_once('.').map(|(parent, _)| parent)
 }
 
-/// 已校验的子图 ID 由各级子图全名逐级限定。
+/// 从最外层到所属子图，逐级返回完整 ID。
 fn subgraph_path(group: Option<&str>) -> impl Iterator<Item = &str> {
     group.into_iter().flat_map(|id| {
         id.match_indices('.')

@@ -10,4 +10,4 @@ pub const MAX_ATTEMPTS: i32 = 3;
 
 pub use record::{RunHandle, Task, TaskRecord, TaskStatus};
 pub use store::{Dispatch, MergeMode, Successor};
-pub(crate) use store::{JoinExternalEntry, JoinRule, SettlementRules, TaskStore};
+pub(crate) use store::{JoinRule, SettlementRules, TaskStore};

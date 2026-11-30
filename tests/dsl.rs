@@ -495,23 +495,29 @@ fn isolated_arrows_require_an_explicit_subgraph_boundary() {
 #[tokio::test]
 async fn join_slots_use_serde_deserialization_names() {
     use serde_json::{Map, Value, json};
+    use std::marker::PhantomData;
+
+    struct Tag;
 
     #[derive(Serialize, Deserialize, JoinInput)]
     #[serde(rename_all(serialize = "SCREAMING_SNAKE_CASE", deserialize = "camelCase"))]
-    struct Renamed {
-        first_value: Value,
+    struct Renamed<T, Marker>
+    where
+        T: Clone,
+    {
+        first_value: T,
         #[serde(rename(serialize = "output", deserialize = "input"))]
         second_value: Value,
         r#type: Value,
         #[serde(skip)]
-        _unused: usize,
+        _marker: PhantomData<Marker>,
     }
 
     let graph = workflow! {
         workflow_id: "serde-join";
         title: "Renamed slots";
         context: Ctx;
-        nodes { source => PassThrough, join => JoinNode::<Renamed>::new() }
+        nodes { source => PassThrough, join => JoinNode::<Renamed<Value, Tag>>::new() }
         edges { source -> join::first_value, source -> join::second_value, source -> join::r#type }
     }
     .unwrap();

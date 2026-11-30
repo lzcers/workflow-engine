@@ -202,7 +202,7 @@ impl<'c> BackendTx for SqliteTx<'_, 'c> {
         .map(RunTask::from)
         .collect();
         let scopes = sqlx::query_as::<_, RunScope>(
-            "SELECT scope_id, parent_scope_id, trigger_task_id FROM scopes
+            "SELECT scope_id, parent_scope_id FROM scopes
              WHERE workflow_id = ?1 AND run_id = ?2",
         )
         .bind(workflow_id)

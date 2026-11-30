@@ -1,7 +1,7 @@
 //! 纯 Rust 的槽位驱动 JOIN 状态推进：单趟不动点 + 作用域缓存 + 多轮历史失败隔离。
 //!
 //! 裁决规则：
-//! 1. **实时失败传播**：匹配到的外部入口或本作用域（含后代）内**本轮**存在 `failed` 上游 → 立即级联失败；
+//! 1. **实时失败传播**：本作用域（含后代）内**本轮**存在 `failed` 上游 → 立即级联失败；
 //! 2. **活跃上游等待**：等待实际匹配的活跃任务。只互相等待、没有其它阻塞者的一组 collecting JOIN 以循环等待失败；
 //! 3. **槽位终态验收**：所有上游终结后，逐个检查 `rule.required_slots` 是否均已收到贡献（存在于 `contributed_slots`）→
 //!    任一必填槽缺失则立即标 `failed`，全部满足则转 `pending` 并物化 `Append` 槽位。
@@ -35,7 +35,6 @@ pub(crate) struct RunTask {
 pub(crate) struct RunScope {
     pub scope_id: i64,
     pub parent_scope_id: Option<i64>,
-    pub trigger_task_id: i64,
 }
 
 /// 本次结算需要写回数据库的 JOIN 状态变更。
@@ -53,27 +52,20 @@ enum Verdict {
 }
 
 struct RunIndex<'a> {
-    task_by_id: HashMap<i64, usize>,
     tasks_by_name: HashMap<&'a str, Vec<usize>>,
-    scope_by_id: HashMap<i64, RunScope>,
     children_by_parent: HashMap<Option<i64>, Vec<i64>>,
     local_scopes_cache: HashMap<Option<i64>, HashSet<Option<i64>>>,
-    entry_triggers_cache: HashMap<Option<i64>, Vec<i64>>,
 }
 
 impl<'a> RunIndex<'a> {
     fn build(tasks: &'a [RunTask], scopes: &[RunScope]) -> Self {
-        let mut task_by_id = HashMap::with_capacity(tasks.len());
         let mut tasks_by_name: HashMap<&'a str, Vec<usize>> = HashMap::new();
         for (idx, task) in tasks.iter().enumerate() {
-            task_by_id.insert(task.task_id, idx);
             tasks_by_name.entry(task.name.as_str()).or_default().push(idx);
         }
 
-        let mut scope_by_id = HashMap::with_capacity(scopes.len());
         let mut children_by_parent: HashMap<Option<i64>, Vec<i64>> = HashMap::new();
-        for &scope in scopes {
-            scope_by_id.insert(scope.scope_id, scope);
+        for scope in scopes {
             children_by_parent
                 .entry(scope.parent_scope_id)
                 .or_default()
@@ -81,12 +73,9 @@ impl<'a> RunIndex<'a> {
         }
 
         Self {
-            task_by_id,
             tasks_by_name,
-            scope_by_id,
             children_by_parent,
             local_scopes_cache: HashMap::new(),
-            entry_triggers_cache: HashMap::new(),
         }
     }
 
@@ -107,55 +96,6 @@ impl<'a> RunIndex<'a> {
             }
         }
         self.local_scopes_cache.insert(root, visited);
-    }
-
-    /// 从最外层隔离作用域（depth = 0）到当前作用域的触发任务 ID 链。
-    fn ensure_entry_triggers(&mut self, root: Option<i64>) {
-        if self.entry_triggers_cache.contains_key(&root) {
-            return;
-        }
-        let mut triggers = Vec::new();
-        let mut seen = HashSet::new();
-        let mut scope_id = root;
-        while let Some(id) = scope_id {
-            if !seen.insert(id) {
-                break;
-            }
-            let Some(scope) = self.scope_by_id.get(&id) else {
-                break;
-            };
-            triggers.push(scope.trigger_task_id);
-            scope_id = scope.parent_scope_id;
-        }
-        triggers.reverse();
-        self.entry_triggers_cache.insert(root, triggers);
-    }
-
-    /// 匹配触发当前子图实例的外部直接入口任务索引。
-    fn matched_external_entries(
-        &mut self,
-        scope_id: Option<i64>,
-        rule: &JoinRule,
-        tasks: &[RunTask],
-    ) -> Vec<usize> {
-        if rule.external_entries.is_empty() {
-            return Vec::new();
-        }
-        self.ensure_entry_triggers(scope_id);
-        let entries = &self.entry_triggers_cache[&scope_id];
-        let mut matched = Vec::new();
-        for ext in &rule.external_entries {
-            let Some(&trigger_task_id) = entries.get(ext.entry_depth) else {
-                continue;
-            };
-            let Some(&idx) = self.task_by_id.get(&trigger_task_id) else {
-                continue;
-            };
-            if tasks[idx].name == ext.name {
-                matched.push(idx);
-            }
-        }
-        matched
     }
 
     /// 计算多轮汇合的失败隔离截断 ID：若同作用域内已有更早进入终态的同名 JOIN，
@@ -185,7 +125,6 @@ impl<'a> RunIndex<'a> {
         statuses: &[TaskStatus],
     ) -> Verdict {
         let join_task = &tasks[join_idx];
-        let matched_entries = self.matched_external_entries(join_task.scope_id, rule, tasks);
         let cutoff = self.failure_cutoff(join_task, tasks, statuses);
         self.ensure_local_scopes(join_task.scope_id);
         let local_scopes = &self.local_scopes_cache[&join_task.scope_id];
@@ -197,20 +136,17 @@ impl<'a> RunIndex<'a> {
             .copied()
             .filter(|&idx| idx != join_idx && local_scopes.contains(&tasks[idx].scope_id));
 
-        // 1) 实时失败传播：外部入口或本作用域内本轮上游失败则立即级联失败。
-        if matched_entries
-            .iter()
-            .any(|&idx| statuses[idx] == TaskStatus::Failed)
-            || local_upstreams
-                .clone()
-                .any(|idx| tasks[idx].task_id > cutoff && statuses[idx] == TaskStatus::Failed)
+        // 1) 本作用域内本轮上游失败则立即级联失败。
+        if local_upstreams
+            .clone()
+            .any(|idx| tasks[idx].task_id > cutoff && statuses[idx] == TaskStatus::Failed)
         {
             return Verdict::Failed(UPSTREAM_FAILED_ERR);
         }
 
         // 2) 仍有可运行的上游时继续等待。否则记录具体阻塞 JOIN 的快照下标。
         let mut blockers = Vec::new();
-        for idx in matched_entries.into_iter().chain(local_upstreams) {
+        for idx in local_upstreams {
             match statuses[idx] {
                 TaskStatus::Pending | TaskStatus::Running => return Verdict::WaitingOnWork,
                 TaskStatus::Collecting => blockers.push(idx),

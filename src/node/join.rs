@@ -2,14 +2,15 @@
 //!
 //! 业务结构体通过 `#[derive(JoinInput)]` 声明字段槽位：
 //! - 普通字段 `T`：单值必填槽（`MergeMode::Set`，`required = true`，禁止 `->*`）
-//! - `Option<T>`：单值可选槽，缺字段时得到 `None`。类型别名需标注 `#[join(optional)]`。
+//! - `Option<T>` 单值可选槽可接收 `T` 或 `Option<T>`。显式 `None` 写入 JSON `null`，
+//!   零份贡献则按 Serde 的缺字段规则处理。类型别名需标注 `#[join(optional)]`。
 //! - 普通字段用 `#[join(optional)]` 声明可选时，缺字段的值来自字段或容器的 Serde 默认值。
 //!   带自定义反序列化函数的可选单值字段也需要默认值。
 //! - `#[join(collect)] Vec<T>`：聚合必填槽（`MergeMode::Append`，`required = true`，允许 `->*`）
 //! - `#[join(collect, optional)] Vec<T>`：聚合可选槽（`MergeMode::Append`，`required = false`，允许 `->*`）
 //!
 //! JOIN 就绪完全以**槽位满足度**与**作用域内上游状态**裁决：
-//! 1. 实时失败传播：有效外部入口或本作用域（含后代）内本轮存在 `failed` 上游 → 立即标 `failed`；
+//! 1. 本作用域（含后代）内，本轮可向当前 JOIN 贡献的上游一旦失败，JOIN 随即失败。
 //! 2. 活跃上游等待：继续收集直到活跃上游终结。只等待彼此的封闭 JOIN 环以 `cyclic JOIN dependency` 失败；
 //! 3. 槽位验收：所有上游终结后，检查全部必填槽位（`required == true`）是否已收到有效贡献 → 任一缺失则标 `failed`，全部满足则物化 `Append` 槽位并转 `pending`。
 //!
