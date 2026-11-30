@@ -108,3 +108,32 @@ struct Summary {
     count: Option<u32>,
 }
 ```
+
+JOIN 按结构体字段组装输入。`serde(from)` 让 Serde 先读取另一种类型，因此派生时会报错。
+
+```compile_fail
+use serde::{Deserialize, Serialize};
+use workflow_engine::JoinInput;
+#[derive(Serialize, Deserialize, JoinInput)]
+#[serde(from = "String")]
+struct Message { text: String }
+impl From<String> for Message {
+    fn from(text: String) -> Self { Self { text } }
+}
+```
+
+`serde(try_from)` 同样会把输入交给另一种类型反序列化。
+
+```compile_fail
+use serde::{Deserialize, Serialize};
+use workflow_engine::JoinInput;
+#[derive(Serialize, Deserialize, JoinInput)]
+#[serde(try_from = "String")]
+struct Count { value: u32 }
+impl TryFrom<String> for Count {
+    type Error = std::num::ParseIntError;
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        Ok(Self { value: text.parse()? })
+    }
+}
+```

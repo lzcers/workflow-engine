@@ -199,6 +199,23 @@ fn triggers_are_discovered_and_orthogonal_to_incoming_edges() {
 }
 
 #[test]
+fn success_cycles_are_rejected() {
+    let cycle = workflow! {
+        workflow_id: "cycle"; title: "Cycle"; context: Ctx;
+        nodes { a => PassThrough, b => PassThrough }
+        edges { a -> b, a -> b, b -> a }
+    };
+    assert!(matches!(cycle, Err(GraphError::SuccessCycle)));
+
+    let self_loop = workflow! {
+        workflow_id: "self-loop"; title: "Self-loop"; context: Ctx;
+        nodes { a => PassThrough }
+        edges { a -> a }
+    };
+    assert!(matches!(self_loop, Err(GraphError::SuccessCycle)));
+}
+
+#[test]
 fn failure_edge_dsl_syntax_and_source_order() {
     let g: Graph<Ctx> = workflow!(
         workflow_id: "test";

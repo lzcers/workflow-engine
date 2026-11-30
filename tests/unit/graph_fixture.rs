@@ -114,6 +114,7 @@ fn affected_join_depths_include_root_and_deduplicate_siblings() {
         &[
             ("start", Normal, None),
             ("root_join", Join, None),
+            ("group.producer", Normal, Some("group")),
             ("group.first", Join, Some("group")),
             ("group.second", Join, Some("group")),
         ],
@@ -121,10 +122,14 @@ fn affected_join_depths_include_root_and_deduplicate_siblings() {
             ("start", "root_join"),
             ("root_join", "group.first"),
             ("root_join", "group.second"),
+            ("group.producer", "root_join"),
+            ("group.producer", "group.first"),
+            ("group.producer", "group.second"),
         ],
     );
     let rules = graph.settlement_rules();
-    assert_eq!(rules.affected_scope_depths("start"), &[0, 1]);
-    assert_eq!(rules.affected_scope_depths("root_join"), &[1]);
+    assert_eq!(rules.affected_scope_depths("group.producer"), &[0, 1]);
+    assert_eq!(rules.affected_scope_depths("start"), &[0]);
+    assert!(rules.affected_scope_depths("root_join").is_empty());
     assert!(rules.affected_scope_depths("group.first").is_empty());
 }

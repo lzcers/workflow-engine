@@ -190,7 +190,7 @@ impl<'a> RunIndex<'a> {
         self.ensure_local_scopes(join_task.scope_id);
         let local_scopes = &self.local_scopes_cache[&join_task.scope_id];
         let local_upstreams = rule
-            .upstreams
+            .local_upstreams
             .iter()
             .filter_map(|name| self.tasks_by_name.get(name.as_str()))
             .flatten()

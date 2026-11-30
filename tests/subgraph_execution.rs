@@ -381,6 +381,50 @@ struct ValuesJoin {
     values: Vec<i32>,
 }
 
+async fn reentry_starts_a_separate_join(url: &str) {
+    let engine = Engine::new(url).await.unwrap();
+    let (results, mut events) = mpsc::unbounded_channel();
+    let gate = Arc::new(Semaphore::new(0));
+    let graph = workflow! {
+        workflow_id: "join-reentry"; title: "JOIN across re-entry";
+        context: Context { task: None, results };
+        nodes { relay => pass::<i32>() }
+        subgraph group {
+            nodes {
+                seed => pass::<i32>(), slow => PausedProducer(gate.clone()),
+                check => FailOnNegative, joined => JoinNode::<ValuesJoin>::new()
+            }
+            edges { seed -> joined::values, seed -> check, check -> slow }
+        }
+        edges { group.slow -> relay, relay -> group.joined::values }
+    }.unwrap();
+    let workflow = engine.make(graph);
+    for seed in [-1, 2] {
+        let run = workflow.submit("group.seed", seed).await.unwrap();
+        let mut next_join = async || {
+            loop {
+                let (task, output) = events.recv().await.unwrap();
+                if task.run_id == run.run_id && task.name == "group.joined" {
+                    return (task.scope_id.unwrap(), output);
+                }
+            }
+        };
+        let (first_scope, first) = tokio::time::timeout(Duration::from_secs(8), next_join())
+            .await
+            .expect("the original JOIN must finish independently of the branch that re-enters");
+        assert_eq!(first, json!({"values": [seed]}));
+        if seed > 0 {
+            gate.add_permits(1);
+            let (second_scope, second) = tokio::time::timeout(Duration::from_secs(8), next_join())
+                .await
+                .expect("the relay must contribute to a new JOIN instance");
+            assert_ne!(first_scope, second_scope);
+            assert_eq!(second, json!({"values": [seed * 10]}));
+        }
+    }
+    workflow.shutdown().await;
+}
+
 async fn waits_for_later_upstream_tasks(url: &str) {
     let engine = Engine::new(url).await.unwrap();
     let (results, mut receiver) = mpsc::unbounded_channel();
@@ -636,6 +680,7 @@ async fn sqlite_nested_scopes_and_entry_correlation() {
     retry_and_recovery_join(&url).await;
     shared_store_uses_each_graphs_join_rules(&url).await;
     join_wait_cycles(&url).await;
+    reentry_starts_a_separate_join(&url).await;
     let _ = std::fs::remove_file(path);
 }
 
@@ -661,6 +706,7 @@ async fn postgres_nested_scopes_and_entry_correlation() {
     retry_and_recovery_join(&url).await;
     shared_store_uses_each_graphs_join_rules(&url).await;
     join_wait_cycles(&url).await;
+    reentry_starts_a_separate_join(&url).await;
 
     let _ = sqlx::query(&format!(r#"DROP SCHEMA IF EXISTS "{schema}" CASCADE"#))
         .execute(&admin)

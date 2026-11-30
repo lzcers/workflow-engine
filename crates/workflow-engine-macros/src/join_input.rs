@@ -106,6 +106,16 @@ pub fn expand_join_input(input: DeriveInput) -> Result<TokenStream> {
             "a transparent input has no named JOIN slot",
         ));
     }
+    if let Some(source) = container
+        .attrs
+        .type_from()
+        .or(container.attrs.type_try_from())
+    {
+        return Err(syn::Error::new_spanned(
+            source,
+            "JoinInput requires field-based deserialization and cannot use #[serde(from)] or #[serde(try_from)]",
+        ));
+    }
 
     let engine = parse_crate_path(&input.attrs)?;
     let ident = &input.ident;

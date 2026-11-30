@@ -50,14 +50,14 @@ pub(crate) struct JoinExternalEntry {
     pub entry_depth: usize,
 }
 
-/// JOIN 的必填槽位、可选聚合槽位、外部入口与全部反向可达上游，在图构建后固定。
+/// JOIN 的槽位、外部直接入口与能沿同一子图实例贡献的上游，在图构建后固定。
 #[derive(Debug, Clone)]
 pub(crate) struct JoinRule {
     pub required_slots: Vec<String>,
     /// 未收到贡献时需预置为空数组 `[]` 的可选聚合槽位（`#[join(collect, optional)]`）。
     pub optional_append_slots: Vec<String>,
     pub external_entries: Vec<JoinExternalEntry>,
-    pub upstreams: Vec<String>,
+    pub local_upstreams: Vec<String>,
 }
 
 /// 图构建时预计算的静态结算规则，由存储层在结算事务内消费。

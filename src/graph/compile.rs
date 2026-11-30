@@ -54,7 +54,7 @@ impl<Ctx> Graph<Ctx> {
                 continue;
             };
             let rule = self.build_join_rule(name, &entry.scope_path, specs, &incoming_all);
-            for upstream in &rule.upstreams {
+            for upstream in &rule.local_upstreams {
                 affected_scope_depths
                     .entry(Arc::from(upstream.as_str()))
                     .or_default()
@@ -91,18 +91,17 @@ impl<Ctx> Graph<Ctx> {
             .collect();
 
         // 识别所有跨边界进入本 JOIN 的直接前驱（包含成功边与失败边），记录公共前缀深度。
+        let direct = incoming_all.get(dst).map(Vec::as_slice).unwrap_or(&[]);
         let mut ext_seen: HashMap<&str, usize> = HashMap::new();
-        if let Some(srcs) = incoming_all.get(dst) {
-            for &src in srcs {
-                let src_scope = &self.nodes[src].scope_path;
-                if !src_scope.starts_with(target_scope) {
-                    let depth = src_scope
-                        .iter()
-                        .zip(target_scope)
-                        .take_while(|(a, b)| a == b)
-                        .count();
-                    ext_seen.insert(src, depth);
-                }
+        for &src in direct {
+            let src_scope = &self.nodes[src].scope_path;
+            if !src_scope.starts_with(target_scope) {
+                let depth = src_scope
+                    .iter()
+                    .zip(target_scope)
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                ext_seen.insert(src, depth);
             }
         }
         let mut external_entries: Vec<JoinExternalEntry> = ext_seen
@@ -114,29 +113,28 @@ impl<Ctx> Graph<Ctx> {
             .collect();
         external_entries.sort_by(|a, b| a.name.cmp(&b.name));
 
-        // 反向 BFS 覆盖所有仍可能为该 JOIN 产出贡献的上游（排除 dst 自身）。
-        let mut stack: Vec<&str> = incoming_all
-            .get(dst)
-            .map(|v| v.as_slice())
-            .unwrap_or(&[])
-            .to_vec();
+        // 离开目标子图后再进入会创建新实例；沿这样的路径无法向当前 JOIN 贡献。
+        let mut stack = direct.to_vec();
         let mut seen: HashSet<&str> = HashSet::new();
         while let Some(node) = stack.pop() {
-            if node == dst || !seen.insert(node) {
+            if node == dst
+                || !self.nodes[node].scope_path.starts_with(target_scope)
+                || !seen.insert(node)
+            {
                 continue;
             }
             if let Some(preds) = incoming_all.get(node) {
                 stack.extend(preds.iter().copied());
             }
         }
-        let mut upstreams: Vec<String> = seen.into_iter().map(str::to_owned).collect();
-        upstreams.sort();
+        let mut local_upstreams: Vec<String> = seen.into_iter().map(str::to_owned).collect();
+        local_upstreams.sort();
 
         JoinRule {
             required_slots,
             optional_append_slots,
             external_entries,
-            upstreams,
+            local_upstreams,
         }
     }
 }

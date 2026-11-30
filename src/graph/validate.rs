@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use petgraph::{algo::toposort, graphmap::DiGraphMap};
 use serde_json::Value;
 
 use super::{
@@ -149,35 +150,10 @@ impl<Ctx> Graph<Ctx> {
             }
         }
 
-        // success 子图无环（Kahn 拓扑排序）
-        let mut indegree: HashMap<&str, usize> =
-            self.nodes.keys().map(|k| (k.as_ref(), 0)).collect();
-        let mut succ: HashMap<&str, Vec<&str>> = HashMap::new();
-        for e in &self.success_edges {
-            *indegree.entry(e.dst()).or_insert(0) += 1;
-            succ.entry(e.src()).or_default().push(e.dst());
-        }
-        let mut queue: Vec<&str> = indegree
-            .iter()
-            .filter(|(_, deg)| **deg == 0)
-            .map(|(&k, _)| k)
-            .collect();
-        let mut visited = 0;
-        while let Some(n) = queue.pop() {
-            visited += 1;
-            if let Some(next) = succ.get(n) {
-                for &m in next {
-                    let d = indegree.get_mut(m).unwrap();
-                    *d -= 1;
-                    if *d == 0 {
-                        queue.push(m);
-                    }
-                }
-            }
-        }
-        if visited != self.nodes.len() {
-            return Err(GraphError::SuccessCycle);
-        }
+        let success_topology = DiGraphMap::<_, ()>::from_edges(
+            self.success_edges.iter().map(|edge| (edge.src(), edge.dst())),
+        );
+        toposort(&success_topology, None).map_err(|_| GraphError::SuccessCycle)?;
 
         // failure 回边禁止指回自身。
         for e in &self.failure_edges {
