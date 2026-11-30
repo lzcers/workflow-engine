@@ -230,8 +230,8 @@ fn failure_edge_dsl_syntax_and_source_order() {
         }
         edges {
             a -> b |> |_: serde_json::Value| serde_json::json!(1),
-            b -> a on_error |> |_| serde_json::json!(2),
             b -> c when_error(|e| e.error.is_retryable()) |> |e| e.input,
+            b -> a on_error |> |_| serde_json::json!(2),
         }
     )
     .unwrap();
@@ -247,10 +247,8 @@ fn failure_edge_dsl_syntax_and_source_order() {
     let retry = g
         .plan_failure("b", &serde_json::json!(1), &NodeError::retryable("boom"))
         .unwrap();
-    assert_eq!(retry.len(), 2);
-    let mut dsts: Vec<_> = retry.iter().map(|s| s.dst.as_ref()).collect();
-    dsts.sort();
-    assert_eq!(dsts, vec!["a", "c"]);
+    let dsts: Vec<_> = retry.iter().map(|s| s.dst.as_ref()).collect();
+    assert_eq!(dsts, ["c", "a"]);
     let skip = g
         .plan_failure("b", &serde_json::json!(1), &NodeError::permanent("boom"))
         .unwrap();

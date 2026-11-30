@@ -273,14 +273,9 @@ pub(super) fn validate_subgraphs<'a>(
                     detail: "isolated edge (->! / ->+) must not target a JOIN node".into(),
                 });
             }
-            let src_scopes: Vec<_> = subgraph_path(source_group).collect();
-            let dst_scopes: Vec<_> = subgraph_path(destination_group).collect();
-            let common = src_scopes
-                .iter()
-                .zip(&dst_scopes)
-                .take_while(|(a, b)| a == b)
-                .count();
-            if dst_scopes.len() <= common {
+            if destination_group
+                .is_none_or(|group| subgraph_path(source_group).any(|id| id == group))
+            {
                 return Err(GraphError::InvalidEdge {
                     src: src.to_owned(),
                     dst: dst.to_owned(),
