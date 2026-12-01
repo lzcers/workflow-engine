@@ -21,7 +21,7 @@ use serde_json::Value;
 
 use planner::EdgePlanner;
 
-use crate::node::{EdgeSlot, NodeError, TypeFingerprint};
+use super::node::{EdgeSlot, NodeError, TypeFingerprint};
 
 /// 边的路由与分发模式（单值/列表 × 共享/隔离作用域的完整 2×2 对称矩阵）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

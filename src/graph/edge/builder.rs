@@ -15,7 +15,9 @@ use super::{
     Edge, EdgeError, EdgeMode, Failed,
     planner::{EdgePlanner, pass_through_value, serialize_inputs, wrap_failed_value},
 };
-use crate::node::{EdgeSlot, JoinInput, JoinSlot, Node, NodeError, NodeKey, TypeFingerprint};
+use crate::graph::node::{
+    EdgeSlot, JoinInput, JoinSlot, Node, NodeError, NodeKey, TypeFingerprint,
+};
 
 type CondFn<Src> = Box<dyn Fn(&Src) -> bool + Send + Sync>;
 type TransFn<Src, Payload> = Box<dyn Fn(Src) -> Payload + Send + Sync>;

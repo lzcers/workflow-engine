@@ -13,8 +13,7 @@ use tracing::{error, warn};
 
 use crate::{
     error::StorageError,
-    graph::Graph,
-    node::{NodeContext, NodeError},
+    graph::{Graph, NodeContext, NodeError},
     task::{MAX_ATTEMPTS, Successor, TaskRecord, TaskStore, store::LEASE_DURATION},
 };
 

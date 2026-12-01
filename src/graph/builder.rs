@@ -2,9 +2,10 @@
 
 use std::{collections::HashMap, sync::Arc};
 
-use super::super::edge::{Edge, EdgeKind};
-use super::super::node::{Node, NodeKey};
-use super::{Graph, GraphNode, SubgraphDescription, qualified_parent, subgraph_path};
+use super::{
+    Edge, EdgeKind, Graph, GraphNode, Node, NodeKey, SubgraphDescription, qualified_parent,
+    subgraph_path,
+};
 use crate::error::GraphError;
 
 /// 图构建器：注册节点、子图与统一边，组装并静态校验。

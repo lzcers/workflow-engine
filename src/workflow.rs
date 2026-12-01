@@ -9,8 +9,7 @@ use tokio::{
 };
 
 use crate::error::EngineError;
-use crate::graph::{ErasedGraph, Graph};
-use crate::node::{NodeContext, Trigger};
+use crate::graph::{ErasedGraph, Graph, NodeContext, Trigger};
 use crate::scheduler::{HubRegistration, Scheduler, WakeHub};
 pub use crate::task::RunHandle;
 use crate::task::{Task, TaskStore};

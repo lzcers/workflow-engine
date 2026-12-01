@@ -21,8 +21,7 @@ use runner::{ExecutionOutcome, notify_outcome, panic_detail, run_task};
 pub(crate) use wake_hub::{HubRegistration, WakeHub};
 
 use crate::{
-    graph::Graph,
-    node::NodeContext,
+    graph::{Graph, NodeContext},
     task::{TaskRecord, TaskStore, store::LEASE_DURATION},
 };
 

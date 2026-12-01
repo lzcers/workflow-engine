@@ -6,7 +6,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use super::{EdgeError, EdgeKind};
-use crate::node::NodeError;
+use crate::graph::NodeError;
 
 type SuccessPlannerFn = Box<dyn Fn(&Value) -> Result<Vec<Value>, EdgeError> + Send + Sync>;
 type FailurePlannerFn =

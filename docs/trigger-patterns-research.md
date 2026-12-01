@@ -19,7 +19,7 @@ Temporal 还将重叠执行策略和迟到补发窗口作为 Schedule 行为显�
 
 图负责声明触发条件，宿主负责具体触发器的注册、注销与监听，引擎通过现有提交路径执行事件。
 
-- Event 节点实现同一个 `Node`，声明 `TASK_TYPE = TaskType::Event`，使用原来的 nodes/edges 注册方式。[Node](../src/node/mod.rs)
+- Event 节点实现同一个 `Node`，声明 `TASK_TYPE = TaskType::Event`，使用原来的 nodes/edges 注册方式。[Node](../src/graph/node/mod.rs)
 - `Node::trigger()` 返回 `Option<Trigger>`，普通节点默认返回 `None`。`Trigger { kind: String, config: Value }` 是描述数据，不具有独立身份或运行生命周期。种类和具体配置由宿主解释。
 - Event 节点必须有触发声明，其他节点必须没有；成功边和失败边都不能指向 Event 节点。构图时验证这些规则。[Graph](../src/graph/mod.rs)
 - `Graph::describe()` 的节点包含 `task_type` 与 `trigger`。`Graph::triggers()` 和 `Workflow::triggers()` 返回按节点名排序的 `(node_id, Trigger)` 列表，供宿主注册；这些查询均不会建立监听。[Description](../src/graph/description.rs)、[Workflow](../src/workflow.rs)

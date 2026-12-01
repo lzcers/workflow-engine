@@ -5,10 +5,11 @@ use std::collections::{HashMap, HashSet};
 use petgraph::{algo::toposort, graphmap::DiGraphMap};
 use serde_json::Value;
 
+use super::node::TypeFingerprint;
 use super::{
     EdgeKind, EdgeMode, Graph, MergeMode, SubgraphDescription, qualified_parent, subgraph_path,
 };
-use crate::{error::GraphError, node::TypeFingerprint};
+use crate::error::GraphError;
 
 impl<Ctx> Graph<Ctx> {
     /// 静态校验：元数据非空、子图归属与隔离边界合法、JOIN 槽位完整且类型匹配、

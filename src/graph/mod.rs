@@ -3,28 +3,30 @@
 mod builder;
 mod compile;
 mod description;
+mod edge;
 mod erased;
+mod node;
 mod validate;
 
 use std::{collections::HashMap, sync::Arc};
 
 use serde_json::Value;
 
-use super::node::AnyNode;
 use crate::{
     error::EngineError,
     task::{Dispatch, SettlementRules, Successor, Task},
 };
+use node::AnyNode;
 
-pub use crate::edge::{Edge, EdgeError, EdgeKind, EdgeMode, Failed};
 pub use crate::error::GraphError;
-pub use crate::node::{
+pub use builder::GraphBuilder;
+pub use description::{EdgeDescription, GraphDescription, NodeDescription, SubgraphDescription};
+pub use edge::{Edge, EdgeError, EdgeKind, EdgeMode, Failed};
+pub use erased::ErasedGraph;
+pub use node::{
     JoinInput, JoinNode, JoinPolicy, JoinSlot, MergeMode, Node, NodeContext, NodeError, NodeKey,
     SlotSpec, Trigger,
 };
-pub use builder::GraphBuilder;
-pub use description::{EdgeDescription, GraphDescription, NodeDescription, SubgraphDescription};
-pub use erased::ErasedGraph;
 
 /// 节点实例、展示信息与预计算的子图作用域路径共用一条记录。
 struct GraphNode<Ctx> {

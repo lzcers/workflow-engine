@@ -1,6 +1,6 @@
 use serde_json::json;
 
-use crate::node::MergeMode;
+use crate::task::MergeMode;
 
 use super::merge_join_slot;
 

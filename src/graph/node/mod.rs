@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 
-use super::task::TaskRecord;
+use crate::task::TaskRecord;
 
 mod join;
 
